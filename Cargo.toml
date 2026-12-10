@@ -112,6 +112,9 @@ talktosc = "0.3.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 notify-rust = "4"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile = "3"
 # Tests generate throwaway SSH keys at runtime instead of embedding

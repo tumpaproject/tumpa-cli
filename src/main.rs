@@ -187,6 +187,13 @@ fn main() {
     }
 }
 
+#[cfg(windows)]
+fn print_help() {
+    Args::command().print_help().expect("failed to print help");
+    println!();
+}
+
+#[cfg(unix)]
 fn print_help() {
     let exe = std::env::current_exe()
         .ok()

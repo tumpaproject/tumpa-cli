@@ -4,6 +4,35 @@ All notable changes to tumpa-cli are documented in this file.
 Older releases (before 0.6.1) are documented by their git tags and
 commit history.
 
+## [Unreleased]
+
+### Added
+
+- The release workflow now builds a Windows x64 ZIP containing
+  `tcli.exe`, `tclig.exe`, the desktop PIN prompt, and a WSL wrapper.
+  A PowerShell script also builds the Windows executables from source.
+- Git for Windows and WSL Git can sign and verify commits and tags
+  using the same Windows keystore and a YubiKey connected to Windows.
+  The WSL wrapper runs the Windows executables, preserves piped data
+  and exit codes, and translates Git's temporary signature path for
+  verification. See the [Windows and WSL setup guide](docs/windows.md).
+- On Windows, `tcli agent` caches credentials through a local named
+  pipe restricted to the current user. Add `--ssh` to serve Windows
+  OpenSSH as well. `tcli socket ssh` prints the pipe name to use for
+  `SSH_AUTH_SOCK`. The setup guide includes automatic startup at sign-in.
+- The bundled `tumpa-pinentry.exe` opens a masked Windows desktop
+  dialog for PINs and passphrases, including requests from WSL. It
+  preserves spaces and non-ASCII characters. Set `PINENTRY_PROGRAM`
+  to choose another helper. If the bundled helper is unavailable,
+  Tumpa also checks for Gpg4win and GnuPG pinentry installations.
+
+### Changed
+
+- CI builds the Windows executables and tests the PIN dialog and
+  Git tag signing and verification from both Windows and WSL.
+- Git and EditorConfig now default repository text files to LF so
+  Windows checkouts and edits keep shell scripts usable on Linux and WSL.
+
 ## [0.6.4] - 2026-07-31
 
 ### Added

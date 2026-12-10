@@ -877,6 +877,9 @@ fn log_pinentry_at_startup() {
         Some((name, path)) => {
             log::info!("pinentry: using {} (resolved to {})", name, path.display())
         }
+        #[cfg(windows)]
+        None => log::warn!("GUI pinentry unavailable. Set PINENTRY_PROGRAM to the full path of a Windows pinentry executable."),
+        #[cfg(not(windows))]
         None => log::warn!(
             "pinentry: no candidate resolved on PATH ({:?}) — \
              passphrase prompts will fall back to STDIN. \

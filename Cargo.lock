@@ -3982,6 +3982,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "wecanencrypt",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

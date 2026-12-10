@@ -19,9 +19,8 @@
 
 pub mod assuan;
 
-use std::io::{BufRead, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use zeroize::Zeroizing;
@@ -222,22 +221,6 @@ pub fn clear_all_cached_secrets(fingerprint: &str) {
     clear_cached_passphrase(fingerprint);
 }
 
-/// Open a connection to the agent socket with a 10-minute read timeout.
-///
-/// The timeout has to cover the full pinentry round-trip — the agent
-/// only replies once the user finishes typing — so a short cache-style
-/// timeout would spuriously kill interactive prompts. On a cache hit
-/// the agent answers in milliseconds, so the long ceiling only
-/// matters when humans are involved.
-fn agent_connect() -> Option<UnixStream> {
-    let socket_path = agent::default_socket_path().ok()?;
-    let stream = UnixStream::connect(&socket_path).ok()?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(600)))
-        .ok()?;
-    Some(stream)
-}
-
 /// Try a cache-only `GET_PASSPHRASE` against the agent.
 ///
 /// Used by step 1 of `get_passphrase` so a cache hit can short-circuit
@@ -247,17 +230,8 @@ fn agent_connect() -> Option<UnixStream> {
 /// input on this path — that's the job of [`try_agent_get_or_prompt`].
 fn try_agent_get(cache_key: &str) -> Option<Zeroizing<String>> {
     let socket_path = agent::default_socket_path().ok()?;
-    let mut stream = std::os::unix::net::UnixStream::connect(&socket_path).ok()?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .ok()?;
-
-    let request = format!("GET_PASSPHRASE {}\n", cache_key);
-    stream.write_all(request.as_bytes()).ok()?;
-
-    let mut response = String::new();
-    let mut reader = std::io::BufReader::new(&stream);
-    reader.read_line(&mut response).ok()?;
+    let request = format!("GET_PASSPHRASE {cache_key}\n");
+    let response = agent::request(&socket_path, &request, Duration::from_secs(2)).ok()?;
 
     match agent::protocol::parse_response(&response) {
         Some(agent::protocol::Response::Passphrase(p)) => Some(p),
@@ -267,23 +241,16 @@ fn try_agent_get(cache_key: &str) -> Option<Zeroizing<String>> {
 
 /// Try `GET_OR_PROMPT` against the agent.
 fn try_agent_get_or_prompt(cache_key: &str, description: &str, prompt: &str) -> AgentPromptOutcome {
-    let mut stream = match agent_connect() {
-        Some(s) => s,
-        None => return AgentPromptOutcome::NoAgent,
+    let Ok(path) = agent::default_socket_path() else {
+        return AgentPromptOutcome::NoAgent;
     };
-
     let b64_desc = agent::protocol::encode_utf8(description);
     let b64_prompt = agent::protocol::encode_utf8(prompt);
     let request = format!("GET_OR_PROMPT {} {} {}\n", cache_key, b64_desc, b64_prompt);
-    if stream.write_all(request.as_bytes()).is_err() {
+    // Allow time for the user to answer an interactive pinentry dialog.
+    let Ok(response) = agent::request(&path, &request, Duration::from_secs(600)) else {
         return AgentPromptOutcome::NoAgent;
-    }
-
-    let mut response = String::new();
-    let mut reader = std::io::BufReader::new(&stream);
-    if reader.read_line(&mut response).is_err() {
-        return AgentPromptOutcome::NoAgent;
-    }
+    };
 
     match agent::protocol::parse_response(&response) {
         Some(agent::protocol::Response::Passphrase(pass)) => AgentPromptOutcome::Got(pass),
@@ -312,26 +279,12 @@ fn try_agent_put(fingerprint: &str, passphrase: &Zeroizing<String>) {
 }
 
 fn try_agent_put_at_path(socket_path: &Path, fingerprint: &str, passphrase: &Zeroizing<String>) {
-    let mut stream = match UnixStream::connect(socket_path) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .ok();
-
     let b64 = {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(passphrase.as_bytes())
     };
     let request = format!("PUT_PASSPHRASE {} {}\n", fingerprint, b64);
-    let _ = stream.write_all(request.as_bytes());
-
-    // Read the OK response
-    let mut response = String::new();
-    let mut reader = std::io::BufReader::new(&stream);
-    let _ = reader.read_line(&mut response);
+    let _ = agent::request(socket_path, &request, Duration::from_secs(2));
 }
 
 /// Try to drop a cached passphrase from the agent.
@@ -346,22 +299,8 @@ fn try_agent_clear(fingerprint: &str) {
 }
 
 fn try_agent_clear_at_path(socket_path: &Path, fingerprint: &str) {
-    let mut stream = match UnixStream::connect(socket_path) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-        .ok();
-
-    let request = format!("CLEAR_PASSPHRASE {}\n", fingerprint);
-    let _ = stream.write_all(request.as_bytes());
-
-    // Read the OK response
-    let mut response = String::new();
-    let mut reader = std::io::BufReader::new(&stream);
-    let _ = reader.read_line(&mut response);
+    let request = format!("CLEAR_PASSPHRASE {fingerprint}\n");
+    let _ = agent::request(socket_path, &request, Duration::from_secs(2));
 }
 
 /// Fallback: prompt on terminal via rpassword-style read.
