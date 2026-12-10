@@ -327,9 +327,9 @@ pub(crate) fn classify_card_pin_error(e: &wecanencrypt::Error) -> CardPinError {
 /// Does this unclassified card-error text describe the card judging
 /// (and rejecting) a PIN, as opposed to a transport/state failure?
 ///
-/// wecanencrypt 0.16.3 builds `CardError::PinIncorrect`/`PinBlocked`
+/// wecanencrypt 0.18.0 builds `CardError::PinIncorrect`/`PinBlocked`
 /// by substring-matching the openpgp-card error text for "63C" /
-/// "6983" / "blocked" — but openpgp-card 0.6.1 renders a wrong PIN
+/// "6983" / "blocked" — but openpgp-card 0.7.4 renders a wrong PIN
 /// (SW 63CX) as "Password not checked, N allowed retries", so the
 /// wrong-PIN case reaches us as `CardError::CardError`. Without this
 /// text check a judged-and-rejected PIN classifies as a transport
@@ -625,8 +625,8 @@ mod tests {
     /// error's *Display text*, so constructing `PinIncorrect` directly
     /// would pass even when the real chain never produces it — which
     /// is exactly the bug this test exists to catch (openpgp-card
-    /// 0.6.1 renders SW 63CX as "Password not checked, N allowed
-    /// retries", which wecanencrypt 0.16.3 does not recognize).
+    /// 0.7.4 renders SW 63CX as "Password not checked, N allowed
+    /// retries", which wecanencrypt 0.18.0 does not recognize).
     #[test]
     fn card_pin_error_classification() {
         use openpgp_card::ocard::StatusBytes;

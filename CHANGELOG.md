@@ -28,6 +28,9 @@ commit history.
 
 ### Changed
 
+- Update to wecanencrypt 0.18.0, libtumpa 0.5.0, and pgp 0.22. Key listings
+  use Jiff timestamps and retain the GnuPG colon format for creation and expiry.
+
 - CI builds the Windows executables and tests the PIN dialog and
   Git tag signing and verification from both Windows and WSL.
 - Git and EditorConfig now default repository text files to LF so
