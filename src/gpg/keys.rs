@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::store;
 
@@ -32,12 +32,12 @@ fn sanitize_uid(uid: &str) -> String {
 /// runs server-side. The validity field exists precisely to give the
 /// caller a chance to filter unusable keys *before* the encrypt
 /// attempt, so it must be honest.
-fn primary_validity(is_revoked: bool, expiration_time: Option<DateTime<Utc>>) -> &'static str {
+fn primary_validity(is_revoked: bool, expiration_time: Option<Timestamp>) -> &'static str {
     if is_revoked {
         return "r";
     }
     if let Some(exp) = expiration_time {
-        if exp <= Utc::now() {
+        if exp <= Timestamp::now() {
             return "e";
         }
     }
@@ -51,7 +51,7 @@ fn primary_validity(is_revoked: bool, expiration_time: Option<DateTime<Utc>>) ->
 /// Subkey expiry is independent of primary expiry in OpenPGP, so the
 /// caller computes both and the consumer (e.g. `pass`'s `grep ^sub:`)
 /// gets per-subkey validity.
-fn subkey_validity(is_revoked: bool, expiration_time: Option<DateTime<Utc>>) -> &'static str {
+fn subkey_validity(is_revoked: bool, expiration_time: Option<Timestamp>) -> &'static str {
     primary_validity(is_revoked, expiration_time)
 }
 
@@ -75,10 +75,10 @@ pub fn list_keys_colon(key_ids: &[String], keystore_path: Option<&PathBuf>) -> R
     };
 
     for key in &keys {
-        let creation_epoch = key.creation_time.timestamp();
+        let creation_epoch = key.creation_time.as_second();
         let expiry_epoch = key
             .expiration_time
-            .map(|t| t.timestamp().to_string())
+            .map(|t| t.as_second().to_string())
             .unwrap_or_default();
 
         // Primary key line -- always "pub" for --list-keys (even if we have the secret).
@@ -117,10 +117,10 @@ pub fn list_keys_colon(key_ids: &[String], keystore_path: Option<&PathBuf>) -> R
         // (Mail's recipient picker, pass) so they can skip unusable
         // subkeys without re-querying the keystore.
         for sk in &key.subkeys {
-            let sk_creation = sk.creation_time.timestamp();
+            let sk_creation = sk.creation_time.as_second();
             let sk_expiry = sk
                 .expiration_time
-                .map(|t| t.timestamp().to_string())
+                .map(|t| t.as_second().to_string())
                 .unwrap_or_default();
             let sk_validity = subkey_validity(sk.is_revoked, sk.expiration_time);
 
@@ -154,7 +154,7 @@ pub fn list_secret_keys_colon(keystore_path: Option<&PathBuf>) -> Result<()> {
     let keys = keystore.list_secret_keys()?;
 
     for key in &keys {
-        let creation_epoch = key.creation_time.timestamp();
+        let creation_epoch = key.creation_time.as_second();
         let validity = primary_validity(key.is_revoked, key.expiration_time);
 
         // sec line (12 fields)
@@ -175,7 +175,7 @@ pub fn list_secret_keys_colon(keystore_path: Option<&PathBuf>) -> Result<()> {
         // validity "r" (matches GnuPG); see list_keys_colon for the
         // rationale.
         for sk in &key.subkeys {
-            let sk_creation = sk.creation_time.timestamp();
+            let sk_creation = sk.creation_time.as_second();
             let sk_validity = subkey_validity(sk.is_revoked, sk.expiration_time);
             let caps = match sk.key_type {
                 wecanencrypt::KeyType::Encryption => "e",
@@ -209,18 +209,27 @@ pub fn list_config() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use jiff::SignedDuration;
 
     #[test]
     fn primary_validity_handles_revoked_expired_and_ok() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         // Revoked beats everything else.
         assert_eq!(primary_validity(true, None), "r");
-        assert_eq!(primary_validity(true, Some(now + Duration::days(30))), "r");
+        assert_eq!(
+            primary_validity(true, Some(now + SignedDuration::from_hours(30 * 24))),
+            "r"
+        );
         // Expired key with past expiration_time.
-        assert_eq!(primary_validity(false, Some(now - Duration::days(1))), "e");
+        assert_eq!(
+            primary_validity(false, Some(now - SignedDuration::from_hours(24))),
+            "e"
+        );
         // Future expiration_time.
-        assert_eq!(primary_validity(false, Some(now + Duration::days(30))), "-");
+        assert_eq!(
+            primary_validity(false, Some(now + SignedDuration::from_hours(30 * 24))),
+            "-"
+        );
         // No expiration set.
         assert_eq!(primary_validity(false, None), "-");
     }
@@ -229,7 +238,7 @@ mod tests {
     fn primary_validity_treats_now_as_expired() {
         // A key whose expiration time is exactly now is no longer
         // usable. Lean on the inclusive `<=` boundary.
-        let exp = Utc::now();
+        let exp = Timestamp::now();
         assert_eq!(primary_validity(false, Some(exp)), "e");
     }
 
@@ -259,7 +268,7 @@ mod tests {
         // surface the subkey's own validity, not the primary's, so
         // recipient pickers (like Tumpa Mail's compose UI) skip the
         // subkey rather than greenlighting an encrypt that will fail.
-        let past = Utc::now() - Duration::days(7);
+        let past = Timestamp::now() - SignedDuration::from_hours(7 * 24);
         assert_eq!(subkey_validity(false, Some(past)), "e");
         assert_eq!(subkey_validity(true, Some(past)), "r");
     }

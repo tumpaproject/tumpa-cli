@@ -45,17 +45,12 @@ default = []
 experimental = []
 
 [dependencies]
-# Keep this on a wecanencrypt release that ships the Curve25519 `0x40`
-# prefix + (X25519, X25519) match arm needed by Nitrokey 3
-# (opcard-rs >= 1.5) ECC card uploads. 0.16.2 is the release whose
-# encrypt / decrypt surface backs the human-facing `tcli encrypt` /
-# `tcli decrypt` subcommands (see ADR 0010).
-wecanencrypt = { version = "0.16.3", features = ["keystore", "card-pcsc", "network"] }
-libtumpa = { version = "0.4.5", features = ["card", "network"] }
+wecanencrypt = { version = "0.18.0", features = ["keystore", "card-pcsc", "network"] }
+libtumpa = { version = "0.5.0", features = ["card", "network"] }
 # Must match wecanencrypt's pgp dependency exactly -- both crates parse
 # detached signatures using pgp::composed::DetachedSignature, and a version
 # mismatch could cause parser disagreement (see verify.rs dual-parse note).
-pgp = "0.20"
+pgp = "0.22.0"
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 base64 = "0.22"
@@ -63,7 +58,7 @@ hex = "0.4"
 anyhow = "1"
 env_logger = "0.11"
 log = "0.4"
-dirs = "6"
+dirs = "7"
 zeroize = { version = "1", features = ["derive"] }
 rpassword = "7"
 libc = "0.2"
@@ -83,11 +78,7 @@ sha2 = "0.10"
 p256 = "0.13"
 p384 = "0.13"
 p521 = "0.13"
-# `KeyInfo::expiration_time` is `Option<chrono::DateTime<chrono::Utc>>`,
-# and the `--list-keys --with-colons` validity computation needs to
-# compare it against `Utc::now()`. Promoted from dev-deps so production
-# code can call `Utc::now()`.
-chrono = "0.4"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 
 # Direct PCSC APDU sender used by `card_touch::read_uif_via_talktosc`,
 # the fallback that catches per-slot UIF on YubiKey firmware 4.3.x and
@@ -127,4 +118,4 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # a wrong PIN classifies as Rejected end-to-end (wecanencrypt matches
 # on the error's Display text, so a version skew would test the wrong
 # strings).
-openpgp-card = "0.6.1"
+openpgp-card = "0.7.4"

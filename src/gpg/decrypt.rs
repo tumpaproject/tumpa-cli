@@ -475,7 +475,7 @@ mod tests {
                 certifications: Vec::new(),
             }],
             subkeys: Vec::new(),
-            creation_time: chrono::Utc::now(),
+            creation_time: jiff::Timestamp::now(),
             expiration_time: None,
             is_secret: true,
             is_revoked: false,
