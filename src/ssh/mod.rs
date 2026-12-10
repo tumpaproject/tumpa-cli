@@ -9,16 +9,21 @@ pub const SSH_AGENT_RSA_SHA2_256: u32 = 2;
 pub const SSH_AGENT_RSA_SHA2_512: u32 = 4;
 
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+#[cfg(unix)]
 use ssh_agent_lib::agent::bind;
+#[cfg(unix)]
 use ssh_agent_lib::agent::service_binding::Binding;
 
+#[cfg(unix)]
 use crate::cache::CredentialCache;
 use agent::TumpaBackend;
 
 /// Run the SSH agent, listening on the given binding.
+#[cfg(unix)]
 pub async fn run_agent(host: &str, keystore_path: Option<PathBuf>) -> Result<()> {
     let binding: Binding = host
         .parse()
@@ -66,6 +71,7 @@ pub async fn run_agent(host: &str, keystore_path: Option<PathBuf>) -> Result<()>
 }
 
 /// Run the SSH agent with a shared credential cache from the unified agent.
+#[cfg(unix)]
 pub async fn run_agent_with_cache(
     host: &str,
     keystore_path: Option<PathBuf>,
@@ -101,5 +107,20 @@ pub async fn run_agent_with_cache(
 
     result.map_err(|e| anyhow::anyhow!("SSH agent error: {:?}", e))?;
 
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn run_agent(host: &str, keystore_path: Option<PathBuf>) -> Result<()> {
+    let listener = crate::agent::windows::PipeListener::bind(std::path::Path::new(host))?;
+    serve_pipe(listener, TumpaBackend::new(keystore_path)).await
+}
+
+#[cfg(windows)]
+pub(crate) async fn serve_pipe(
+    listener: crate::agent::windows::PipeListener,
+    backend: TumpaBackend,
+) -> Result<()> {
+    ssh_agent_lib::agent::listen(listener, backend).await?;
     Ok(())
 }

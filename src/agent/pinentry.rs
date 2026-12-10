@@ -56,7 +56,7 @@ pub enum SharedOutcome {
 ///
 /// Other unixes: same Linux rules.
 pub fn is_desktop_session() -> bool {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", windows)) {
         return true;
     }
     has_nonempty_env("DISPLAY") || has_nonempty_env("WAYLAND_DISPLAY")
@@ -233,9 +233,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn macos_is_always_desktop() {
-        // Even with no DISPLAY set, macOS path returns true.
+    #[cfg(any(target_os = "macos", windows))]
+    fn native_gui_works_without_display_env() {
+        // Native desktop pinentry does not use X11 or Wayland.
         with_display_env(None, None, || {
             assert!(is_desktop_session());
         });

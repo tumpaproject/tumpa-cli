@@ -1,0 +1,115 @@
+# Windows and WSL
+
+Windows runs `tcli.exe`, `tclig.exe`, and the agent. Both PowerShell and WSL Git can use the same Windows keystore, PIN prompt, and YubiKey. Leave the YubiKey attached to Windows with its OpenPGP (CCID) interface enabled. The card backend uses the Windows Smart Card service. [PC/SC platform support](https://docs.rs/pcsc-sys/latest/pcsc_sys/)
+
+## Install on Windows
+
+Extract the Windows x64 release ZIP into a directory you control, for example `C:\Tools\tumpa`, and add it to your Windows user PATH. Start a new PowerShell and check both commands.
+
+```powershell
+tcli.exe --version
+tclig.exe --version
+```
+
+To build from source, install stable Rust for `x86_64-pc-windows-msvc`, Visual Studio Build Tools with **Desktop development with C++**, and the Windows SDK. From the repository root run the following in a Developer PowerShell. The executables are in `target\release`.
+
+```powershell
+.\contrib\windows\build.ps1
+```
+
+## Set up the YubiKey
+
+With the YubiKey plugged in, import the **public OpenPGP certificate** corresponding to its signing key. Use the primary fingerprint from `tcli.exe list` for Git. The default database is `%USERPROFILE%\.tumpa\keys.db`. The secret signing key stays on the YubiKey.
+
+```powershell
+tcli.exe card status
+tcli.exe import '.\my public key.asc'
+tcli.exe list
+```
+
+If the card is missing, check that Windows can see its smart card reader and that the card has not been attached to WSL using USB forwarding.
+
+Keep `tumpa-pinentry.exe` beside `tcli.exe` and `tclig.exe`. When a command needs a PIN or passphrase, a masked Tumpa dialog opens on your Windows desktop, including for Git commands from WSL. Press Enter to submit or Esc to cancel. The helper uses Windows Forms from .NET Framework 4.x. The build script compiles it with the Framework compiler included with 64-bit Windows.
+
+To select another pinentry, set `PINENTRY_PROGRAM` to its full Windows path before starting the agent or client. If the bundled helper is unavailable, Tumpa also checks the Gpg4win and GnuPG `bin` directories under Program Files.
+
+## Start the native agent
+
+In a separate PowerShell, run the agent in the foreground. Leave that window open during use. Ctrl+C stops it and discards its in-memory credentials.
+
+```powershell
+tcli.exe agent --ssh
+```
+
+To start the agent automatically at sign-in, close the foreground agent and register a scheduled task from your Windows account. The interactive logon lets the agent open the PIN dialog on your desktop. Set the execution time limit to zero so the agent can run throughout a long login session.
+
+```powershell
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$action = New-ScheduledTaskAction -Execute (Get-Command tcli.exe).Source -Argument 'agent --ssh'
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName 'Tumpa Agent' -Action $action -Trigger $trigger -Principal $principal -Settings $settings
+Start-ScheduledTask -TaskName 'Tumpa Agent'
+```
+
+Use `Get-ScheduledTask -TaskName 'Tumpa Agent'` to check the state and `Stop-ScheduledTask -TaskName 'Tumpa Agent'` to stop it.
+
+The cache and SSH endpoints are local named pipes scoped to your Windows account. The Windows clients find the cache automatically, including when started by WSL. Use `tcli.exe agent` for the cache alone. To use the SSH endpoint with **Windows OpenSSH**, run the following in the PowerShell where you run SSH.
+
+```powershell
+$env:SSH_AUTH_SOCK = (tcli.exe socket ssh)
+& "$env:WINDIR\System32\OpenSSH\ssh-add.exe" -L
+```
+
+The SSH identity on an OpenPGP card comes from its authentication key. Import its matching public certificate before starting the agent. Use `tcli.exe cache clear` to discard cached credentials while keeping the agent running. WSL's native Linux SSH client expects a Unix socket. From WSL, use Windows `ssh.exe` for this named-pipe agent, as follows.
+
+```bash
+SSH_AUTH_SOCK="$(tcli.exe socket ssh | tr -d '\r')" \
+    WSLENV="SSH_AUTH_SOCK/w${WSLENV:+:$WSLENV}" ssh.exe user@host
+```
+
+## Sign with Git for Windows
+
+Run these commands in the repository whose commits you want to sign. Replace the sample fingerprint with the full fingerprint of your certificate. Use `--global` on each `git config` command if you want the settings for all Windows repositories.
+
+```powershell
+git config gpg.format openpgp
+git config gpg.openpgp.program (Get-Command tclig.exe).Source
+git config user.signingkey 'YOUR_FULL_OPENPGP_FINGERPRINT'
+git config commit.gpgsign true
+```
+
+For your next commit, run `git commit -S`, enter the user PIN when prompted, and touch the YubiKey if its signing slot requires touch. Check the resulting commit with `git verify-commit HEAD`. A public-only keystore lets you confirm the hardware path by removing the YubiKey after signing. The commit should still verify, and signing with that key should require reconnecting the card. [Git signing configuration](https://git-scm.com/docs/git-config)
+
+## Use the Windows programs from WSL
+
+Enable WSL's Windows executable interoperability. In WSL Bash, put the directory containing the EXEs on PATH if it is not already inherited from Windows. Install the supplied Bash wrapper under both command names. Set `wrapper` to the copy beside the executables in the ZIP or to `contrib/wsl/tumpa-wsl` in the source checkout.
+
+```bash
+export PATH="$HOME/.local/bin:/mnt/c/Tools/tumpa:$PATH"
+wrapper=/mnt/c/Tools/tumpa/tumpa-wsl
+install -Dm755 "$wrapper" "$HOME/.local/bin/tcli"
+install -Dm755 "$wrapper" "$HOME/.local/bin/tclig"
+command -v tcli tclig tcli.exe tclig.exe
+tcli card status
+tcli list
+```
+
+Keep the PATH setting in your shell startup file. Both wrappers run the EXE directly, so pipes and redirections carry the original bytes and Git receives the EXE's exit status. For file operands, use Windows paths or convert Linux paths with `wslpath -aw`. You can also use stdin when the command accepts `-`.
+
+```bash
+tcli describe "$(wslpath -aw "$HOME/my public key.asc")"
+tcli import - < "$HOME/my public key.asc"
+```
+
+Configure **WSL Git** with the absolute Linux path to the `tclig` wrapper. If Windows and WSL access the same checkout, the local Git config is shared. In that case put the program path in each environment's own global Git config and remove any repository-local program override that takes precedence.
+
+```bash
+git config --global gpg.openpgp.program "$HOME/.local/bin/tclig"
+git config gpg.format openpgp
+git config user.signingkey 'YOUR_FULL_OPENPGP_FINGERPRINT'
+git config commit.gpgsign true
+```
+
+Sign your next commit with `git commit -S` and check it with `git verify-commit HEAD`. During verification the wrapper converts Git's temporary signature filename to a Windows path, including files under the distro's `/tmp`. The signed payload is read from stdin. [WSL file and executable interoperability](https://learn.microsoft.com/en-us/windows/wsl/filesystems)

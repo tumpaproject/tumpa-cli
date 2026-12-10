@@ -1,0 +1,4 @@
+* text=auto eol=lf
+
+contrib/wsl/tumpa-wsl text eol=lf
+tests/test_windows_wsl.sh text eol=lf

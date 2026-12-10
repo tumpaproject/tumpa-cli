@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Install this file as both tcli and tclig. See docs/windows.md.
+set -eu
+case ${0##*/} in
+    tcli)  exec tcli.exe "$@" ;;
+    tclig) ;;
+    *) echo 'Install this wrapper under the name tcli or tclig.' >&2; exit 2 ;;
+esac
+
+# Git supplies the signed payload on stdin and a temporary signature by
+# filename. Convert that filename, including files in the distro's /tmp.
+args=()
+while (($#)); do
+    case $1 in
+        --verify)
+            args+=("$1")
+            shift
+            if (($#)) && [[ $1 != - && $1 != *:\\* && $1 != *:/* && $1 != \\\\* ]]; then
+                path=$(wslpath -aw "$1")
+                args+=("$path")
+                shift
+            fi
+            ;;
+        --verify=/*)
+            path=$(wslpath -aw "${1#--verify=}")
+            args+=("--verify=$path")
+            shift
+            ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+exec tclig.exe "${args[@]}"

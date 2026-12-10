@@ -46,6 +46,7 @@ pub enum PromptOutcome {
 ///   then bare `pinentry`. Homebrew absolute paths are appended so an
 ///   agent spawned by launchd with a reduced PATH still finds the
 ///   binary.
+/// - On Windows, try the bundled helper beside the executable, then Program Files.
 /// - Elsewhere, `pinentry` is the only default.
 pub fn pinentry_candidates() -> Vec<String> {
     if let Ok(explicit) = std::env::var("PINENTRY_PROGRAM") {
@@ -58,6 +59,24 @@ pub fn pinentry_candidates() -> Vec<String> {
             "/usr/local/bin/pinentry-mac".to_string(),
             "pinentry".to_string(),
         ]
+    } else if cfg!(windows) {
+        let bundled = std::env::current_exe().ok().map(|exe| {
+            exe.with_file_name("tumpa-pinentry.exe")
+                .to_string_lossy()
+                .into_owned()
+        });
+        let installed = ["ProgramFiles(x86)", "ProgramFiles"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .flat_map(|dir| {
+                [
+                    "Gpg4win/bin/pinentry.exe",
+                    "GnuPG/bin/pinentry.exe",
+                    "GnuPG/bin/pinentry-basic.exe",
+                ]
+                .map(|name| Path::new(&dir).join(name).to_string_lossy().into_owned())
+            });
+        bundled.into_iter().chain(installed).collect()
     } else {
         vec!["pinentry".to_string()]
     }
@@ -242,12 +261,19 @@ fn drive_assuan(
     if writeln!(stdin, "GETPIN").is_err() {
         err!("GETPIN write failed");
     }
-    line.clear();
+    let outcome = read_pin_response(&mut reader);
+    let _ = writeln!(stdin, "BYE");
+    outcome
+}
+
+#[cfg(not(windows))]
+fn read_pin_response(reader: &mut impl BufRead) -> CandidateResult {
+    let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
-        err!("GETPIN read failed");
+        return CandidateResult::ProtocolErr("GETPIN read failed".to_string());
     }
 
-    let outcome = if let Some(data) = line.strip_prefix("D ") {
+    if let Some(data) = line.strip_prefix("D ") {
         let pass = Zeroizing::new(data.trim_end().to_string());
         // Read trailing OK after data line.
         line.clear();
@@ -265,21 +291,62 @@ fn drive_assuan(
         // token after `ERR ` is the numeric code.
         match parse_gpg_err_code(rest) {
             Some(code) if is_cancel_code(code) => CandidateResult::Cancelled,
-            _ => {
-                let _ = writeln!(stdin, "BYE");
-                return CandidateResult::ProtocolErr(format!("pinentry error: {}", rest.trim()));
-            }
+            _ => CandidateResult::ProtocolErr(format!("pinentry error: {}", rest.trim())),
         }
     } else if line.starts_with("OK") {
         // Empty input → treat as cancel.
         CandidateResult::Cancelled
     } else {
-        let _ = writeln!(stdin, "BYE");
-        return CandidateResult::ProtocolErr(format!("unexpected response: {}", line.trim()));
-    };
+        CandidateResult::ProtocolErr(format!("unexpected response: {}", line.trim()))
+    }
+}
 
-    let _ = writeln!(stdin, "BYE");
-    outcome
+#[cfg(windows)]
+fn read_pin_response(reader: &mut impl BufRead) -> CandidateResult {
+    let mut secret = Zeroizing::new(Vec::new());
+    let mut saw_data = false;
+    loop {
+        let mut frame = Zeroizing::new(Vec::new());
+        if reader.read_until(b'\n', &mut frame).is_err() || frame.pop() != Some(b'\n') {
+            return CandidateResult::ProtocolErr("Incomplete GETPIN reply".into());
+        }
+        if frame.last() == Some(&b'\r') {
+            frame.pop();
+        }
+        if let Some(mut data) = frame.strip_prefix(b"D ") {
+            saw_data = true;
+            while let Some((&byte, rest)) = data.split_first() {
+                if byte == b'%' {
+                    let mut decoded = [0];
+                    if rest.len() < 2 || hex::decode_to_slice(&rest[..2], &mut decoded).is_err() {
+                        return CandidateResult::ProtocolErr("Invalid GETPIN escape".into());
+                    }
+                    secret.push(decoded[0]);
+                    data = &rest[2..];
+                } else {
+                    secret.push(byte);
+                    data = rest;
+                }
+            }
+        } else if frame.as_slice() == b"OK" || frame.starts_with(b"OK ") {
+            if !saw_data {
+                return CandidateResult::Cancelled;
+            }
+            return match std::str::from_utf8(&secret) {
+                Ok(pass) => CandidateResult::Got(Zeroizing::new(pass.to_owned())),
+                Err(_) => CandidateResult::ProtocolErr("Invalid UTF-8 in GETPIN reply".into()),
+            };
+        } else if let Some(rest) = frame.strip_prefix(b"ERR ") {
+            let code = std::str::from_utf8(rest).ok().and_then(parse_gpg_err_code);
+            return if code.is_some_and(is_cancel_code) {
+                CandidateResult::Cancelled
+            } else {
+                CandidateResult::ProtocolErr(format!("GETPIN failed (code {code:?})"))
+            };
+        } else if !frame.starts_with(b"S ") && !frame.starts_with(b"#") {
+            return CandidateResult::ProtocolErr("Unexpected GETPIN response".into());
+        }
+    }
 }
 
 fn assuan_escape(s: &str) -> String {
@@ -309,6 +376,28 @@ fn is_cancel_code(code: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{assuan_escape, pinentry_candidates};
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pin_response_waits_for_ok_and_preserves_input() {
+        use super::{read_pin_response, CandidateResult};
+        let mut data = &b"S PINENTRY_LAUNCHED 1\nD  x%25%C3\nD %A9  \r\nOK\n"[..];
+        match read_pin_response(&mut data) {
+            CandidateResult::Got(pass) => assert_eq!(pass.as_str(), " x%é  "),
+            _ => panic!("missing passphrase"),
+        }
+        let mut cancel = &b"D partial\nERR 83886179 Operation cancelled\n"[..];
+        assert!(matches!(
+            read_pin_response(&mut cancel),
+            CandidateResult::Cancelled
+        ));
+        for reply in [&b"D partial\n"[..], b"D %GG\nOK\n", b"D partial\nERR 1\n"] {
+            assert!(matches!(
+                read_pin_response(&mut &*reply),
+                CandidateResult::ProtocolErr(_)
+            ));
+        }
+    }
 
     #[test]
     fn escape_quotes_percent_and_newlines() {

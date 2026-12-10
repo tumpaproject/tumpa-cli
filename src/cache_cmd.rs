@@ -3,8 +3,6 @@
 //! Talks to the running `tcli agent` over `~/.tumpa/agent.sock` using the
 //! line protocol defined in [`crate::agent::protocol`].
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,6 +22,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub fn cmd_cache_clear(target: Option<&str>) -> Result<()> {
     let socket_path = agent::default_socket_path()?;
 
+    #[cfg(unix)]
     if !socket_path.exists() {
         bail!(
             "Agent socket {} does not exist. Start it with `tcli agent`.",
@@ -77,25 +76,8 @@ fn cache_keys_for_fingerprint(fp: &str) -> [String; 3] {
 }
 
 fn send_line(socket_path: &Path, request: &str) -> Result<()> {
-    let mut stream = UnixStream::connect(socket_path)
-        .with_context(|| format!("Failed to connect to agent at {}", socket_path.display()))?;
-
-    stream
-        .set_read_timeout(Some(REQUEST_TIMEOUT))
-        .context("Failed to set socket read timeout")?;
-    stream
-        .set_write_timeout(Some(REQUEST_TIMEOUT))
-        .context("Failed to set socket write timeout")?;
-
-    stream
-        .write_all(request.as_bytes())
-        .context("Failed to send request to agent")?;
-
-    let mut response = String::new();
-    let mut reader = BufReader::new(&stream);
-    reader
-        .read_line(&mut response)
-        .context("Failed to read response from agent")?;
+    let response = agent::request(socket_path, request, REQUEST_TIMEOUT)
+        .with_context(|| format!("Failed to contact agent at {}", socket_path.display()))?;
 
     match protocol::parse_response(&response) {
         Some(protocol::Response::Ok) => Ok(()),

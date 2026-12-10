@@ -21,6 +21,8 @@ jobs:
             os: macos-latest
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
 
     runs-on: ${{ matrix.os }}
 
@@ -40,9 +42,20 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
+        if: runner.os != 'Windows'
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      - name: Build Windows executables
+        if: runner.os == 'Windows'
+        run: ./contrib/windows/build.ps1 -Target ${{ matrix.target }}
+
+      - name: Package Windows executables and WSL wrapper
+        if: runner.os == 'Windows'
+        run: |
+          Compress-Archive -Path target/${{ matrix.target }}/release/tcli.exe, target/${{ matrix.target }}/release/tclig.exe, target/${{ matrix.target }}/release/tumpa-pinentry.exe, contrib/wsl/tumpa-wsl, docs/windows.md -DestinationPath tumpa-cli-${{ matrix.target }}.zip
+
       - name: Package binaries
+        if: runner.os != 'Windows'
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/tcli dist/
@@ -58,7 +71,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tumpa-cli-${{ matrix.target }}
-          path: tumpa-cli-${{ matrix.target }}.tar.gz
+          path: tumpa-cli-${{ matrix.target }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}
 
   # Create a universal macOS binary from the two arch builds
   macos-universal:
@@ -157,6 +170,7 @@ jobs:
         with:
           generate_release_notes: true
           files: |
+            artifacts/tumpa-cli-x86_64-pc-windows-msvc/tumpa-cli-x86_64-pc-windows-msvc.zip
             artifacts/tumpa-cli-x86_64-unknown-linux-gnu/tumpa-cli-x86_64-unknown-linux-gnu.tar.gz
             artifacts/tumpa-cli-x86_64-apple-darwin/tumpa-cli-x86_64-apple-darwin.tar.gz
             artifacts/tumpa-cli-aarch64-apple-darwin/tumpa-cli-aarch64-apple-darwin.tar.gz

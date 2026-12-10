@@ -210,6 +210,7 @@ pub enum Command {
         ssh: bool,
 
         /// SSH agent binding (e.g., unix:///tmp/tcli.sock).
+        #[cfg_attr(windows, clap(help = "Local Windows named pipe for the SSH agent."))]
         #[clap(short = 'H', long)]
         host: Option<String>,
 
@@ -225,6 +226,7 @@ pub enum Command {
     /// GPG cache + SSH agent process, use `tcli agent --ssh` instead.
     SshAgent {
         /// SSH agent binding (e.g., unix:///tmp/tcli-ssh.sock).
+        #[cfg_attr(windows, clap(help = "Local Windows named pipe for the SSH agent."))]
         #[clap(short = 'H', long)]
         host: String,
     },

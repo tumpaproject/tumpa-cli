@@ -36,6 +36,9 @@ For detailed usage instructions, see the
 [Usage Guide](https://github.com/tumpaproject/tumpa-cli/blob/main/docs/usage.md).
 
 
+For native Windows builds, YubiKey setup, and Git signing from PowerShell or WSL, see the
+[Windows and WSL guide](docs/windows.md).
+
 ## Features
 
 - **Git commit and tag signing** -- use as `gpg.program` in git config

@@ -4,165 +4,35 @@ pub mod protocol;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(windows)]
+use ssh_agent_lib::agent::ListeningSocket;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
 
 use crate::cache::CredentialCache;
 use pinentry::{is_desktop_session, PromptDeduper, SharedOutcome};
 
-/// Default agent socket path: ~/.tumpa/agent.sock
-pub fn default_socket_path() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("Could not determine home directory")?;
-    Ok(home.join(".tumpa").join("agent.sock"))
-}
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{default_socket_path, default_ssh_socket_path};
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(windows)]
+pub use windows::{default_socket_path, default_ssh_socket_path};
 
-/// Default SSH agent socket path.
-/// Linux: /run/user/<UID>/tcli-ssh.sock
-/// macOS / fallback: ~/.tumpa/tcli-ssh.sock
-pub fn default_ssh_socket_path() -> Result<String> {
-    let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
-    let dir = if std::path::Path::new(&runtime).exists() {
-        runtime
-    } else {
-        dirs::home_dir()
-            .map(|h| h.join(".tumpa").to_string_lossy().to_string())
-            .unwrap_or_else(|| "/tmp".to_string())
-    };
-    Ok(format!("{}/tcli-ssh.sock", dir))
-}
-
-/// PID file path: ~/.tumpa/agent.pid
-fn pid_file_path() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("Could not determine home directory")?;
-    Ok(home.join(".tumpa").join("agent.pid"))
-}
-
-/// Check if a previous tcli agent is still running by reading the PID
-/// file.
-///
-/// `kill(pid, 0) == 0` alone is not enough: macOS recycles PIDs quickly
-/// (~30s in heavy churn), and a kill check on a PID that's been reused
-/// by an unrelated process returns success — the previous behavior
-/// silently bailed at startup with "Another agent is already running"
-/// even when the original tcli was long dead. Verify the PID's
-/// executable matches our binary name before treating the file as
-/// authoritative; treat any mismatch (or lookup failure) as stale.
-fn is_agent_running() -> bool {
-    let pid_path = match pid_file_path() {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    let pid_str = match std::fs::read_to_string(&pid_path) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let pid: i32 = match pid_str.trim().parse() {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    if unsafe { libc::kill(pid, 0) } != 0 {
-        return false;
-    }
-    // PID exists. Verify it's actually a tcli process — if it's
-    // anything else, the PID file is stale (PID was recycled).
-    match pid_executable_name(pid) {
-        Some(name) if name == "tcli" => true,
-        Some(other) => {
-            log::debug!(
-                "agent.pid points at PID {} which is now {:?}, not tcli; treating as stale",
-                pid,
-                other
-            );
-            false
-        }
-        None => {
-            log::debug!(
-                "agent.pid points at PID {} but its executable is unidentifiable; treating as stale",
-                pid
-            );
-            false
-        }
-    }
-}
-
-/// Look up the file-name of the executable for `pid`.
-///
-/// Returns `None` if the PID is gone, the kernel denies us access, or
-/// we're on a platform without a portable lookup. Callers should treat
-/// `None` as "can't confirm this PID is ours" — i.e. stale.
-#[cfg(target_os = "macos")]
-fn pid_executable_name(pid: i32) -> Option<String> {
-    // libc::proc_pidpath is in the libproc API exposed via libc on
-    // macOS. Buffer size must be at least PROC_PIDPATHINFO_MAXSIZE
-    // (4096) per <sys/proc_info.h>.
-    const MAX_PATH: usize = 4096;
-    let mut buf = vec![0u8; MAX_PATH];
-    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr() as *mut _, buf.len() as u32) };
-    if n <= 0 {
-        return None;
-    }
-    buf.truncate(n as usize);
-    let path = std::str::from_utf8(&buf).ok()?;
-    std::path::Path::new(path)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-}
-
-#[cfg(target_os = "linux")]
-fn pid_executable_name(pid: i32) -> Option<String> {
-    let exe = std::fs::read_link(format!("/proc/{}/exe", pid)).ok()?;
-    exe.file_name().map(|s| s.to_string_lossy().into_owned())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn pid_executable_name(_pid: i32) -> Option<String> {
-    None
-}
-
-/// Are we running under a process supervisor (launchd on macOS,
-/// systemd on Linux)?
-///
-/// When supervised, the PID-file mutex is both unnecessary and
-/// counterproductive: the supervisor guarantees a single live
-/// instance per service label, but the file outlives ungraceful
-/// exits and `is_agent_running()` (even tightened) can't always
-/// disambiguate stale-from-PID-reuse cases — the supervisor handles
-/// it for us. Detection is best-effort:
-///   - macOS launchd: per-user agents are reparented to launchd
-///     (PID 1) immediately after exec.
-///   - systemd: every unit invocation gets `INVOCATION_ID` in the env.
-fn is_supervised() -> bool {
-    if cfg!(target_os = "macos") && unsafe { libc::getppid() } == 1 {
-        return true;
-    }
-    if std::env::var("INVOCATION_ID").is_ok() {
-        return true;
-    }
-    false
-}
-
-fn write_pid_file() -> Result<()> {
-    let pid_path = pid_file_path()?;
-    std::fs::write(&pid_path, format!("{}\n", std::process::id()))?;
-    Ok(())
-}
-
-#[allow(dead_code)]
-fn remove_pid_file() {
-    if let Ok(path) = pid_file_path() {
-        let _ = std::fs::remove_file(path);
-    }
-}
+mod client;
+pub(crate) use client::request;
 
 /// Run the unified agent.
 ///
-/// Always starts the GPG passphrase cache on `~/.tumpa/agent.sock`.
+/// Starts the GPG passphrase cache on its platform-specific local endpoint.
 /// If `ssh` is true, also starts the SSH agent.
 ///
 /// # Security model
 ///
-/// The agent socket is created with 0600 permissions (owner-only).
+/// Windows uses local named pipes restricted to the current user SID. On Unix
+/// the agent socket is created with 0600 permissions (owner-only).
 /// Any process running as the same UID can connect and read cached
 /// passphrases. This is the same trust model as gpg-agent and
 /// ssh-agent — security relies on Unix file permissions, not on
@@ -177,45 +47,10 @@ pub async fn run_agent(
     let cache = Arc::new(Mutex::new(CredentialCache::new()));
     let socket_path = default_socket_path()?;
 
-    // Ensure ~/.tumpa/ exists
-    if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    // PID-file-based "is another agent running" check is only safe
-    // for self-managed startup (cargo install / running from a shell).
-    // Under launchd / systemd the supervisor enforces single-instance
-    // and the PID file becomes a flake source: stale PIDs that get
-    // reused by unrelated processes trip the liveness check, and the
-    // ungraceful-exit-cleanup gap (no Drop / signal handler runs on
-    // SIGKILL) leaves stale entries behind. Skip the mutex when
-    // supervised; the socket cleanup below handles the residue.
-    let supervised = is_supervised();
-    if !supervised && socket_path.exists() && is_agent_running() {
-        anyhow::bail!(
-            "Another agent is already running (PID file: {:?}). \
-             Stop it first or remove the stale socket.",
-            pid_file_path()?
-        );
-    }
-    if socket_path.exists() {
-        // Stale socket from a previous instance (crashed self-managed
-        // agent, or any prior supervised invocation). Safe to remove.
-        std::fs::remove_file(&socket_path)?;
-    }
-
-    write_pid_file()?;
-
-    // Set restrictive umask for socket creation
-    let old_umask = unsafe { libc::umask(0o177) };
-
-    let listener =
-        UnixListener::bind(&socket_path).context(format!("Failed to bind {:?}", socket_path))?;
-
-    // Restore umask
-    unsafe {
-        libc::umask(old_umask);
-    }
+    #[cfg(unix)]
+    let listener = unix::listen(&socket_path)?;
+    #[cfg(windows)]
+    let mut listener = windows::PipeListener::bind(&socket_path)?;
 
     eprintln!("Agent listening on {:?}", socket_path);
     eprintln!("Cache TTL: {} seconds", cache_ttl);
@@ -252,15 +87,28 @@ pub async fn run_agent(
     // Start SSH agent if requested
     if ssh {
         let ssh_cache = cache.clone();
+        #[cfg(unix)]
         let ssh_host = ssh_host.unwrap_or_else(|| {
             default_ssh_socket_path()
                 .map(|p| format!("unix://{}", p))
                 .unwrap_or_else(|_| "unix:///tmp/tcli-ssh.sock".to_string())
         });
 
+        #[cfg(windows)]
+        let ssh_host = ssh_host.map(Ok).unwrap_or_else(default_ssh_socket_path)?;
         let ks_path = keystore_path.clone();
+        #[cfg(windows)]
+        let ssh_listener = windows::PipeListener::bind(std::path::Path::new(&ssh_host))?;
         tokio::spawn(async move {
-            if let Err(e) = crate::ssh::run_agent_with_cache(&ssh_host, ks_path, ssh_cache).await {
+            #[cfg(windows)]
+            let result = crate::ssh::serve_pipe(
+                ssh_listener,
+                crate::ssh::agent::TumpaBackend::with_cache(ks_path, ssh_cache),
+            )
+            .await;
+            #[cfg(unix)]
+            let result = crate::ssh::run_agent_with_cache(&ssh_host, ks_path, ssh_cache).await;
+            if let Err(e) = result {
                 eprintln!("SSH agent error: {}", e);
             }
         });
@@ -269,8 +117,12 @@ pub async fn run_agent(
     // GPG cache protocol listener
     let gpg_cache = cache.clone();
     loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
+        #[cfg(unix)]
+        let accepted = listener.accept().await.map(|(stream, _)| stream);
+        #[cfg(windows)]
+        let accepted = listener.accept().await;
+        match accepted {
+            Ok(stream) => {
                 let client_cache = gpg_cache.clone();
                 let client_deduper = deduper.clone();
                 let ttl = cache_ttl;
@@ -288,12 +140,12 @@ pub async fn run_agent(
 }
 
 async fn handle_client(
-    stream: tokio::net::UnixStream,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     cache: Arc<Mutex<CredentialCache>>,
     deduper: Arc<PromptDeduper>,
     _ttl: u64,
 ) -> Result<()> {
-    let (reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
 
