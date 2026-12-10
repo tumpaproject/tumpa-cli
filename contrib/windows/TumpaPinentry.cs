@@ -8,7 +8,9 @@ using System.Windows.Forms;
 
 internal static class TumpaPinentry
 {
-    private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+    // StreamReader consumes an optional UTF-8 preamble from PowerShell's
+    // redirected stdin. GetBytes still returns only the encoded secret.
+    private static readonly UTF8Encoding Utf8 = new UTF8Encoding(true, true);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int GetWindowTextW(IntPtr hwnd, [Out] char[] text, int capacity);

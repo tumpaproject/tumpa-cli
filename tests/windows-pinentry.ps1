@@ -44,8 +44,15 @@ function Read-Reply {
     if (!$read.Wait(10000)) { throw 'Timed out waiting for pinentry' }
     return $read.Result
 }
-function Assert-Reply([string]$Expected) {
-    if ((Read-Reply) -cne $Expected) { throw 'Unexpected pinentry response' }
+function Assert-Reply([string]$Command, [string]$Expected) {
+    $reply = Read-Reply
+    if ($reply -cne $Expected) {
+        # Report the frame type or error code only. Data frames may contain a PIN.
+        $kind = if ($null -eq $reply) { 'EOF' }
+                elseif ($reply -cmatch '^(ERR [0-9]+|OK|D|S)(?: |$)') { $Matches[1] }
+                else { 'unknown frame' }
+        throw "Unexpected pinentry response to $Command (received $kind, expected '$Expected')"
+    }
 }
 function Answer-Dialog([string]$Action, [string]$InputText) {
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
@@ -77,10 +84,10 @@ function Answer-Dialog([string]$Action, [string]$InputText) {
 }
 
 try {
-    Assert-Reply 'OK Tumpa pinentry ready'
+    Assert-Reply 'startup' 'OK Tumpa pinentry ready'
     foreach ($line in 'SETKEYINFO test', 'SETDESC Test%0AWindows', 'SETPROMPT Test PIN') {
         $proc.StandardInput.WriteLine($line)
-        Assert-Reply 'OK'
+        Assert-Reply ($line.Split(' ')[0]) 'OK'
     }
     if ([Environment]::UserInteractive) {
         # Exercise multi-frame UTF-8 data, literal percent, and trailing spaces.
@@ -97,14 +104,14 @@ try {
         }
         $proc.StandardInput.WriteLine('GETPIN')
         Answer-Dialog 'Cancel' ''
-        Assert-Reply 'ERR 83886179 Operation cancelled'
+        Assert-Reply 'GETPIN (cancel)' 'ERR 83886179 Operation cancelled'
     } else {
         $proc.StandardInput.WriteLine('GETPIN')
-        Assert-Reply 'ERR 1 Interactive desktop unavailable'
+        Assert-Reply 'GETPIN (headless)' 'ERR 1 Interactive desktop unavailable'
         Write-Output 'Verified headless response. GUI submission and cancellation require a desktop.'
     }
     $proc.StandardInput.WriteLine('BYE')
-    Assert-Reply 'OK'
+    Assert-Reply 'BYE' 'OK'
     if (!$proc.WaitForExit(5000) -or $proc.ExitCode -ne 0) { throw 'Pinentry did not exit cleanly' }
 } finally {
     if (!$proc.HasExited) { $proc.Kill() }
