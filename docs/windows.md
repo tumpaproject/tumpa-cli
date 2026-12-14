@@ -2,6 +2,25 @@
 
 Windows runs `tcli.exe`, `tclig.exe`, and the agent. Both PowerShell and WSL Git can use the same Windows keystore, PIN prompt, and YubiKey. Leave the YubiKey attached to Windows with its OpenPGP (CCID) interface enabled. The card backend uses the Windows Smart Card service. [PC/SC platform support](https://docs.rs/pcsc-sys/latest/pcsc_sys/)
 
+## Windows requirements
+
+Both the installer and the portable ZIP require the **Microsoft Visual C++
+Redistributable (x64)**. The x86 package alone is insufficient. If the
+current x64 runtime is already installed, skip these steps.
+
+1. [Download the x64 Redistributable from Microsoft](https://aka.ms/vc14/vc_redist.x64.exe).
+   The same download is available on the last screen of Tumpa Setup.
+2. Run `vc_redist.x64.exe`, accept Microsoft's license terms and select
+   **Install**. Approve the administrator prompt or ask your administrator
+   to install it. Restart Windows if prompted.
+3. After installing or extracting Tumpa, open a new PowerShell window and
+   run `tcli.exe --version` and `tclig.exe --version`.
+
+If either command exits silently, run `$LASTEXITCODE` immediately afterward.
+The value `-1073741515` (`0xC0000135`) means Windows could not find a required
+DLL. If `VCRUNTIME140.dll` is missing, install the x64 runtime or select
+**Repair** in the Microsoft installer. You can do this after installing Tumpa.
+
 ## Install on Windows
 
 Run the x64 installer to install Tumpa for your account in

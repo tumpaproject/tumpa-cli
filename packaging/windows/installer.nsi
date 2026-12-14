@@ -24,11 +24,14 @@ VIAddVersionKey "LegalCopyright" "Tumpa CLI contributors"
 !endif
 
 Var WelcomeText
+Var RuntimeHint
 !define STOP_AGENT "If you started the agent in a terminal, press Ctrl+C in that window.$\r$\n$\r$\nIf it starts at sign-in, open Task Scheduler > Task Scheduler Library. Right-click your running Tumpa CLI Agent task and choose End."
 !define MUI_ABORTWARNING
 !define MUI_WELCOMEPAGE_TEXT "$WelcomeText"
 !define MUI_FINISHPAGE_TEXT_LARGE
-!define MUI_FINISHPAGE_TEXT "Tumpa CLI and the setup guide (windows.md) are in:$\r$\n$INSTDIR$\r$\n$\r$\nOpen a new terminal to use tcli and tclig."
+!define MUI_FINISHPAGE_TEXT "Tumpa CLI and windows.md are in:$\r$\n$INSTDIR$\r$\n$\r$\n$RuntimeHint"
+!define MUI_FINISHPAGE_LINK "Download Microsoft Visual C++ (x64)"
+!define MUI_FINISHPAGE_LINK_LOCATION "https://aka.ms/vc14/vc_redist.x64.exe"
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\windows.md"
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "Open the Git and WSL guide in Notepad"
 !define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
@@ -117,6 +120,12 @@ SectionEnd
 
 Function .onInit
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Tumpa"
+  ; This native x64 installer sees the 64-bit Windows system directory.
+  ${If} ${FileExists} "$SYSDIR\vcruntime140.dll"
+    StrCpy $RuntimeHint "Open a new terminal to use tcli and tclig."
+  ${Else}
+    StrCpy $RuntimeHint "Before using Tumpa, click the Microsoft link below and run vc_redist.x64.exe to install the required runtime."
+  ${EndIf}
   StrCpy $WelcomeText "Install Tumpa CLI for your Windows account in:$\r$\n$INSTDIR$\r$\n$\r$\nClick Next to continue."
   ReadRegStr $0 HKCU "${ARP}" "DisplayVersion"
   ${If} $0 != ""
