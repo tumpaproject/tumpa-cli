@@ -4,6 +4,15 @@ GitHub Actions builds x64 MSVC executables and creates a draft release.
 The maintainer signs the executables and builds the installer on Fedora.
 Only publish the draft after testing the signed files on Windows.
 
+## Download a test build from a branch
+
+In GitHub Actions, choose **Build Windows executables** and click **Run
+workflow**. Select the branch you want to test (the default is `main`) and
+start the run. Under **Artifacts** on the completed run, download
+`tumpa-cli-windows-x64-unsigned-<commit>`. The ZIP contains `tcli.exe`,
+`tclig.exe` and `tumpa-pinentry.exe` at its root. This manual workflow
+doesn't sign, tag or publish anything.
+
 ## Prepare the Fedora machine
 
 Install Python 3.11 or newer, Java, curl, Git, just, GitHub CLI, NSIS and
