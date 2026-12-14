@@ -6,11 +6,18 @@ commit history.
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-14
+
 ### Added
 
 - The release workflow now builds a Windows x64 ZIP containing
   `tcli.exe`, `tclig.exe`, the desktop PIN prompt, and a WSL wrapper.
   A PowerShell script also builds the Windows executables from source.
+- The Windows installer supports per-user installation, optional PATH and
+  agent startup settings, and upgrades that preserve the user's keystore.
+  Maintainers can sign the executables, installer and uninstaller on Fedora.
+- The manual **Build Windows executables** workflow produces a downloadable
+  ZIP of the three unsigned executables from the selected branch.
 - Git for Windows and WSL Git can sign and verify commits and tags
   using the same Windows keystore and a YubiKey connected to Windows.
   The WSL wrapper runs the Windows executables, preserves piped data
@@ -28,9 +35,10 @@ commit history.
 
 ### Changed
 
+- `tclig` supports SOPS encryption and decryption through standard input
+  and output, including the GPG compatibility flags SOPS passes.
 - Update to wecanencrypt 0.18.0, libtumpa 0.5.0, and pgp 0.22. Key listings
   use Jiff timestamps and retain the GnuPG colon format for creation and expiry.
-
 - CI builds the Windows executables and tests the PIN dialog and
   Git tag signing and verification from both Windows and WSL.
 - Git and EditorConfig now default repository text files to LF so
