@@ -131,9 +131,13 @@ Section "Uninstall"
   Delete "$INSTDIR\tumpa-wsl"
   Delete "$INSTDIR\windows.md"
   Delete "$INSTDIR\LICENSE"
-  Delete "$INSTDIR\uninstall.exe"
   ${If} ${Errors}
     !insertmacro Fail "Some Tumpa files could not be removed. Close any running Tumpa programs and retry."
+  ${EndIf}
+  ; Keep the registered uninstaller available for retries until the payload is gone.
+  Delete "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+    !insertmacro Fail "Could not remove uninstall.exe. Close any other uninstallers and retry."
   ${EndIf}
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${ARP}"
