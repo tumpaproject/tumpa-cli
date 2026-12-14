@@ -70,6 +70,7 @@ try {
     }
     & "$PSScriptRoot/windows-pinentry.ps1" -BinDir $dir
     & "$PSScriptRoot/windows-git.ps1" -BinDir $dir
+    if ($LASTEXITCODE -ne 0) { throw 'Git signing or verification failed' }
     $uninstaller = Join-Path $dir 'uninstall.exe'
     Assert-Signed $uninstaller
     Invoke-Setup $uninstaller
