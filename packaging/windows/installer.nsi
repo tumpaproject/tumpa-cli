@@ -1,0 +1,141 @@
+; Compile from the staging directory with makensis -NOCD.
+Target amd64-unicode
+Unicode true
+RequestExecutionLevel user
+AllowSkipFiles off
+SetCompressor /SOLID lzma
+!include "MUI2.nsh"
+!include "Sections.nsh"
+!include "WordFunc.nsh"
+
+!define APPKEY "Software\Tumpa\CLI"
+!define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\TumpaCLI"
+Name "Tumpa CLI"
+BrandingText "Tumpa CLI v${VERSION}  |  The Tumpa Project"
+OutFile "Tumpa-CLI-${VERSION}-x64-Setup.exe"
+InstallDir "$LOCALAPPDATA\Programs\Tumpa"
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "Tumpa CLI"
+VIAddVersionKey "FileDescription" "Tumpa CLI Setup"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "LegalCopyright" "Tumpa CLI contributors"
+!ifndef TEST_BUILD
+  !uninstfinalize 'python3 "${SIGN_SCRIPT}" "%1"' = 0
+!endif
+
+!define MUI_ABORTWARNING
+!define MUI_WELCOMEPAGE_TEXT "Install Tumpa CLI for your Windows account. Close any running Tumpa agent before continuing."
+!define MUI_FINISHPAGE_TEXT "Open a new terminal to use tcli and tclig. See windows.md in the installation directory for Git and WSL setup."
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "LICENSE"
+!insertmacro MUI_PAGE_COMPONENTS
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+
+!macro Fail message
+  MessageBox MB_ICONSTOP|MB_OK "${message}" /SD IDOK
+  SetErrorLevel 1
+  Abort
+!macroend
+
+!macro Configure mode args
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\configure.ps1 "${CONFIG_SCRIPT}"
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\configure.ps1" ${mode} ${args}'
+  Pop $0
+  ${If} $0 != 0
+    !insertmacro Fail "Could not ${mode} Tumpa CLI. Close running Tumpa programs and the agent, then retry. See Details for the error."
+  ${EndIf}
+!macroend
+
+Section "Tumpa CLI (required)" Core
+  SectionIn RO
+  !insertmacro Configure Check ""
+  SetOutPath "$INSTDIR"
+  File "tcli.exe"
+  File "tclig.exe"
+  File "tumpa-pinentry.exe"
+  File "tumpa-wsl"
+  File "windows.md"
+  File "LICENSE"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  WriteRegStr HKCU "${ARP}" "DisplayName" "Tumpa CLI"
+  WriteRegStr HKCU "${ARP}" "Publisher" "Tumpa Project"
+  WriteRegStr HKCU "${ARP}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${ARP}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${ARP}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+  WriteRegStr HKCU "${ARP}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+  WriteRegDWORD HKCU "${ARP}" "NoModify" 1
+  WriteRegDWORD HKCU "${ARP}" "NoRepair" 1
+SectionEnd
+
+Section "Add to my PATH" PathOption
+SectionEnd
+Section /o "Start the SSH agent at sign-in" AgentOption
+SectionEnd
+
+Section -Settings
+  SectionGetFlags ${PathOption} $1
+  IntOp $1 $1 & ${SF_SELECTED}
+  SectionGetFlags ${AgentOption} $2
+  IntOp $2 $2 & ${SF_SELECTED}
+  !insertmacro Configure Configure "$1 $2"
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=3000
+  WriteRegDWORD HKCU "${APPKEY}" "PathSelected" $1
+  WriteRegDWORD HKCU "${APPKEY}" "AgentSelected" $2
+SectionEnd
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${Core} "Install tcli, tclig, the PIN dialog and WSL wrapper for your account."
+  !insertmacro MUI_DESCRIPTION_TEXT ${PathOption} "Use tcli and tclig from new terminals."
+  !insertmacro MUI_DESCRIPTION_TEXT ${AgentOption} "Run tcli agent --ssh at interactive sign-in, with your user permissions."
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+Function .onInit
+  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Tumpa"
+  ReadRegStr $0 HKCU "${ARP}" "DisplayVersion"
+  ${If} $0 != ""
+    ${VersionCompare} $0 "${VERSION}" $1
+    ${If} $1 == 1
+      !insertmacro Fail "A newer version of Tumpa CLI is installed."
+    ${EndIf}
+    ReadRegDWORD $0 HKCU "${APPKEY}" "PathSelected"
+    ${If} $0 == "0"
+      !insertmacro UnselectSection ${PathOption}
+    ${EndIf}
+    ReadRegDWORD $0 HKCU "${APPKEY}" "AgentSelected"
+    ${If} $0 == "1"
+      !insertmacro SelectSection ${AgentOption}
+    ${EndIf}
+  ${ElseIf} ${FileExists} "$INSTDIR\*.*"
+    !insertmacro Fail "Move the existing Tumpa directory in LocalAppData\Programs before installing."
+  ${EndIf}
+FunctionEnd
+
+Section "Uninstall"
+  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Tumpa"
+  ReadRegStr $0 HKCU "${ARP}" "InstallLocation"
+  ${If} $0 != $INSTDIR
+    !insertmacro Fail "No matching Tumpa CLI installation was found for this account."
+  ${EndIf}
+  !insertmacro Configure Check ""
+  !insertmacro Configure Remove ""
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=3000
+  ClearErrors
+  Delete "$INSTDIR\tcli.exe"
+  Delete "$INSTDIR\tclig.exe"
+  Delete "$INSTDIR\tumpa-pinentry.exe"
+  Delete "$INSTDIR\tumpa-wsl"
+  Delete "$INSTDIR\windows.md"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+    !insertmacro Fail "Some Tumpa files could not be removed. Close any running Tumpa programs and retry."
+  ${EndIf}
+  RMDir "$INSTDIR"
+  DeleteRegKey HKCU "${ARP}"
+  DeleteRegKey HKCU "${APPKEY}"
+SectionEnd

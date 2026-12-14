@@ -4,7 +4,18 @@ Windows runs `tcli.exe`, `tclig.exe`, and the agent. Both PowerShell and WSL Git
 
 ## Install on Windows
 
-Extract the Windows x64 release ZIP into a directory you control, for example `C:\Tools\tumpa`, and add it to your Windows user PATH. Start a new PowerShell and check both commands.
+Run the x64 installer to install Tumpa for your account in
+`%LOCALAPPDATA%\Programs\Tumpa`. Adding the directory to your user PATH is
+selected by default. You can also enable the SSH agent at sign-in. Leave
+that option off if you already manage the agent yourself.
+
+Close the agent before upgrading or removing Tumpa. Use **Settings → Apps →
+Installed apps** to uninstall. Your keystore and Git configuration are
+preserved. The installer and uninstaller support `/S` for silent operation.
+
+For a portable installation, extract the Windows x64 ZIP into a directory
+you control, for example `C:\Tools\tumpa`, and add it to your user PATH.
+Start a new PowerShell and check both commands.
 
 ```powershell
 tcli.exe --version
@@ -41,7 +52,11 @@ In a separate PowerShell, run the agent in the foreground. Leave that window ope
 tcli.exe agent --ssh
 ```
 
-To start the agent automatically at sign-in, close the foreground agent and register a scheduled task from your Windows account. The interactive logon lets the agent open the PIN dialog on your desktop. Set the execution time limit to zero so the agent can run throughout a long login session.
+If you enabled startup in the installer, the scheduled task is named
+`Tumpa CLI Agent` followed by your Windows user SID. Skip the manual
+registration below.
+
+To start the agent automatically at sign-in with a portable installation, close the foreground agent and register a scheduled task from your Windows account. The interactive logon lets the agent open the PIN dialog on your desktop. Set the execution time limit to zero so the agent can run throughout a long login session.
 
 ```powershell
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -84,11 +99,11 @@ For your next commit, run `git commit -S`, enter the user PIN when prompted, and
 
 ## Use the Windows programs from WSL
 
-Enable WSL's Windows executable interoperability. In WSL Bash, put the directory containing the EXEs on PATH if it is not already inherited from Windows. Install the supplied Bash wrapper under both command names. Set `wrapper` to the copy beside the executables in the ZIP or to `contrib/wsl/tumpa-wsl` in the source checkout.
+Enable WSL's Windows executable interoperability. In WSL Bash, put the directory containing the EXEs on PATH if it is not already inherited from Windows. Install the supplied Bash wrapper under both command names. The example uses a portable install. With the installer, replace `/mnt/c/Tools/tumpa` with `/mnt/c/Users/USERNAME/AppData/Local/Programs/Tumpa` in both lines.
 
 ```bash
 export PATH="$HOME/.local/bin:/mnt/c/Tools/tumpa:$PATH"
-wrapper=/mnt/c/Tools/tumpa/tumpa-wsl
+wrapper="/mnt/c/Tools/tumpa/tumpa-wsl"
 install -Dm755 "$wrapper" "$HOME/.local/bin/tcli"
 install -Dm755 "$wrapper" "$HOME/.local/bin/tclig"
 command -v tcli tclig tcli.exe tclig.exe

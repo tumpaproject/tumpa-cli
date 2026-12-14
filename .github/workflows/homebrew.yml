@@ -1,0 +1,49 @@
+name: Update Homebrew
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  update-homebrew:
+    if: github.event.release.prerelease == false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Compute per-platform tarball SHA256s
+        id: sha
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          version="${GITHUB_REF_NAME#v}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          for triple in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+            tarball="tumpa-cli-${triple}.tar.gz"
+            curl --fail --location --silent --show-error --output "$tarball" \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$tarball"
+            if [ ! -f "$tarball" ]; then
+              echo "Missing artifact: $tarball" >&2
+              exit 1
+            fi
+            sha=$(sha256sum "$tarball" | cut -d' ' -f1)
+            key="${triple//-/_}"
+            echo "sha_${key}=$sha" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Update Homebrew formula
+        uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4.0.1
+        with:
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          repository: tumpaproject/homebrew-tumpa-cli
+          event-type: update-formula
+          client-payload: |
+            {
+              "version": "${{ steps.sha.outputs.version }}",
+              "sha256": {
+                "aarch64_apple_darwin":     "${{ steps.sha.outputs.sha_aarch64_apple_darwin }}",
+                "x86_64_apple_darwin":      "${{ steps.sha.outputs.sha_x86_64_apple_darwin }}",
+                "x86_64_unknown_linux_gnu": "${{ steps.sha.outputs.sha_x86_64_unknown_linux_gnu }}"
+              }
+            }

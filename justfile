@@ -2,6 +2,18 @@
 _default:
   @just --list
 
+# Fetch an attested Windows artifact and sign the ZIP contents and installer on Fedora.
+windows-release tag run_id:
+    python3 -B packaging/windows/release.py build {{quote(tag)}} --run-id {{quote(run_id)}}
+
+# Verify Windows checksums, code signatures and timestamps locally.
+windows-verify tag:
+    python3 -B packaging/windows/release.py verify {{quote(tag)}}
+
+# Attach the tested Windows files to the existing draft without publishing it.
+windows-upload tag:
+    python3 -B packaging/windows/release.py upload {{quote(tag)}}
+
 # Build both binaries (debug)
 build:
     cargo build
