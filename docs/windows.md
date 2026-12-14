@@ -9,7 +9,23 @@ Run the x64 installer to install Tumpa for your account in
 selected by default. You can also enable the SSH agent at sign-in. Leave
 that option off if you already manage the agent yourself.
 
-Close the agent before upgrading or removing Tumpa. Use **Settings → Apps →
+On the last screen, select **Open the Git and WSL guide in Notepad** and
+click **Finish** to read this guide. To find it later, press **Win+R**, enter
+`%LOCALAPPDATA%\Programs\Tumpa`, and press **Enter**. Open `windows.md`
+with Notepad.
+
+Before upgrading or removing Tumpa, stop the agent if it is running.
+
+- If you started it in a terminal, press **Ctrl+C** in that window.
+- If you enabled startup in the installer, open **Task Scheduler** from
+  Start and select **Task Scheduler Library**. Right-click the running
+  **Tumpa CLI Agent** task for your account and choose **End**. This stops
+  the current session and keeps the task enabled for the next sign-in.
+- If you registered the task manually using the instructions below, its
+  name is **Tumpa Agent**.
+
+If the installer is waiting for files to close, click **Retry**.
+Use **Settings → Apps →
 Installed apps** to uninstall. Your keystore and Git configuration are
 preserved. The installer and uninstaller support `/S` for silent operation.
 

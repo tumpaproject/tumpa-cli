@@ -23,9 +23,16 @@ VIAddVersionKey "LegalCopyright" "Tumpa CLI contributors"
   !uninstfinalize 'python3 "${SIGN_SCRIPT}" "%1"' = 0
 !endif
 
+Var WelcomeText
+!define STOP_AGENT "If you started the agent in a terminal, press Ctrl+C in that window.$\r$\n$\r$\nIf it starts at sign-in, open Task Scheduler > Task Scheduler Library. Right-click your running Tumpa CLI Agent task and choose End."
 !define MUI_ABORTWARNING
-!define MUI_WELCOMEPAGE_TEXT "Install Tumpa CLI for your Windows account. Close any running Tumpa agent before continuing."
-!define MUI_FINISHPAGE_TEXT "Open a new terminal to use tcli and tclig. See windows.md in the installation directory for Git and WSL setup."
+!define MUI_WELCOMEPAGE_TEXT "$WelcomeText"
+!define MUI_FINISHPAGE_TEXT_LARGE
+!define MUI_FINISHPAGE_TEXT "Tumpa CLI and the setup guide (windows.md) are in:$\r$\n$INSTDIR$\r$\n$\r$\nOpen a new terminal to use tcli and tclig."
+!define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\windows.md"
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "Open the Git and WSL guide in Notepad"
+!define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION OpenWindowsGuide
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "LICENSE"
 !insertmacro MUI_PAGE_COMPONENTS
@@ -34,6 +41,10 @@ VIAddVersionKey "LegalCopyright" "Tumpa CLI contributors"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Function OpenWindowsGuide
+  ExecShell "open" "$SYSDIR\notepad.exe" '"$INSTDIR\windows.md"'
+FunctionEnd
 
 !macro Fail message
   MessageBox MB_ICONSTOP|MB_OK "${message}" /SD IDOK
@@ -44,10 +55,20 @@ VIAddVersionKey "LegalCopyright" "Tumpa CLI contributors"
 !macro Configure mode args
   InitPluginsDir
   File /oname=$PLUGINSDIR\configure.ps1 "${CONFIG_SCRIPT}"
+  !if "${mode}" == "Check"
+    checkFiles:
+  !endif
   nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\configure.ps1" ${mode} ${args}'
   Pop $0
+  !if "${mode}" == "Check"
+    ${If} $0 == 32
+      MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "Close any running Tumpa programs, then click Retry.$\r$\n$\r$\n${STOP_AGENT}" /SD IDCANCEL IDRETRY checkFiles
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+  !endif
   ${If} $0 != 0
-    !insertmacro Fail "Could not ${mode} Tumpa CLI. Close running Tumpa programs and the agent, then retry. See Details for the error."
+    !insertmacro Fail "Could not ${mode} Tumpa CLI. See Details for the error."
   ${EndIf}
 !macroend
 
@@ -96,8 +117,10 @@ SectionEnd
 
 Function .onInit
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Tumpa"
+  StrCpy $WelcomeText "Install Tumpa CLI for your Windows account in:$\r$\n$INSTDIR$\r$\n$\r$\nClick Next to continue."
   ReadRegStr $0 HKCU "${ARP}" "DisplayVersion"
   ${If} $0 != ""
+    StrCpy $WelcomeText "Close any running Tumpa programs before continuing.$\r$\n$\r$\n${STOP_AGENT}"
     ${VersionCompare} $0 "${VERSION}" $1
     ${If} $1 == 1
       !insertmacro Fail "A newer version of Tumpa CLI is installed."
