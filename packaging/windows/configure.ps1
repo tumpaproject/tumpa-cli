@@ -12,8 +12,14 @@ if ($Mode -eq 'Check') {
     foreach ($name in 'tcli.exe','tclig.exe','tumpa-pinentry.exe','tumpa-wsl','windows.md','LICENSE','uninstall.exe') {
         $file = Join-Path $dir $name
         if (Test-Path -LiteralPath $file) {
-            # Fail before touching any installed files if the agent is running.
-            $stream = [IO.File]::Open($file, 'Open', 'ReadWrite', 'None')
+            try {
+                $stream = [IO.File]::Open($file, 'Open', 'ReadWrite', 'None')
+            } catch [IO.IOException] {
+                # Let the wizard offer Retry for a Windows sharing violation.
+                if (($_.Exception.HResult -band 0xffff) -ne 32) { throw }
+                Write-Output "File in use: $file"
+                exit 32
+            }
             $stream.Dispose()
         }
     }
