@@ -8,8 +8,12 @@ work=$(mktemp -d)
 dbdir=$(mktemp -d "$bindir/wsl-git-test-XXXXXXXX")
 trap 'rm -rf -- "$work" "$dbdir"' EXIT
 mkdir "$work/bin" "$work/git repo"
+wrapper="$bindir/tumpa-wsl"
+if [[ ! -f "$wrapper" ]]; then
+    wrapper="$repo/contrib/wsl/tumpa-wsl"
+fi
 for tool in tcli tclig; do
-    install -m755 "$repo/contrib/wsl/tumpa-wsl" "$work/bin/$tool"
+    install -m755 "$wrapper" "$work/bin/$tool"
 done
 export PATH="$work/bin:$bindir:$PATH"
 export TUMPA_KEYSTORE="$dbdir/test keys.db" TUMPA_PASSPHRASE=redhat
