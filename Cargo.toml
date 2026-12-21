@@ -53,6 +53,7 @@ libtumpa = { version = "0.5", features = ["card", "network"] }
 # mismatch could cause parser disagreement (see verify.rs dual-parse note).
 pgp = "0.23.0"
 rand = "0.10"
+pcsc = "2.9"
 tempfile = "3"
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"

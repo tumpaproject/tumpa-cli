@@ -154,8 +154,7 @@ pub fn sign(
             ok
         }
         Err(e) => {
-            pinentry::clear_all_cached_secrets(&key_info.fingerprint);
-            return Err(detached_sign_error(
+            return Err(handle_sign_error(
                 e,
                 &key_info,
                 card_ident_used.borrow().is_some(),
@@ -230,15 +229,23 @@ pub fn sign(
     Ok(())
 }
 
-pub(crate) fn detached_sign_error(
+pub(crate) fn handle_sign_error(
     error: libtumpa::Error,
     key_info: &wecanencrypt::KeyInfo,
     card_attempted: bool,
 ) -> anyhow::Error {
-    if !key_info.is_secret && !card_attempted {
-        return anyhow!(error).context("No matching smartcard available");
+    pinentry::clear_all_cached_secrets(&key_info.fingerprint);
+    if !key_info.is_secret && !card_attempted && matches!(error, libtumpa::Error::Sign(_)) {
+        return missing_signing_card(&key_info.fingerprint);
     }
     error.into()
+}
+
+pub(super) fn missing_signing_card(fingerprint: &str) -> anyhow::Error {
+    match crate::list_cards::check_reader_access() {
+        Ok(()) => anyhow!("No matching smartcard available for {fingerprint}"),
+        Err(e) => e.context(format!("Cannot access a signing card for {fingerprint}")),
+    }
 }
 
 /// Prompt the user for the card PIN via pinentry, including card-status
@@ -464,8 +471,12 @@ pub fn clearsign(
             (bytes, backend)
         }
         Err(e) => {
-            pinentry::clear_all_cached_secrets(&key_info.fingerprint);
-            return Err(anyhow!("{e}")).context("cleartext sign failed");
+            return Err(handle_sign_error(
+                e,
+                &key_info,
+                card_ident_used.borrow().is_some(),
+            ))
+            .context("cleartext sign failed");
         }
     };
 

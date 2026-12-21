@@ -31,7 +31,7 @@ use libtumpa::{Passphrase, Pin};
 
 use crate::cli::is_stdio;
 use crate::gpg::sign::{
-    detached_sign_error, prompt_card_pin, prompt_key_passphrase, verify_card_pin, CardPinError,
+    handle_sign_error, prompt_card_pin, prompt_key_passphrase, verify_card_pin, CardPinError,
 };
 use crate::pinentry;
 use crate::store;
@@ -129,8 +129,7 @@ pub fn cmd_sign(
             ok
         }
         Err(e) => {
-            pinentry::clear_all_cached_secrets(&key_info.fingerprint);
-            return Err(detached_sign_error(
+            return Err(handle_sign_error(
                 e,
                 &key_info,
                 secrets.card_ident_used.borrow().is_some(),
@@ -204,8 +203,11 @@ pub fn cmd_sign_inline(
             (bytes, backend)
         }
         Err(e) => {
-            pinentry::clear_all_cached_secrets(&key_info.fingerprint);
-            return Err(anyhow!("{e}"));
+            return Err(handle_sign_error(
+                e,
+                &key_info,
+                secrets.card_ident_used.borrow().is_some(),
+            ));
         }
     };
 

@@ -166,6 +166,8 @@ matching `tumpa-cli` version.
 subset of GnuPG options. APT can remove `gnupg` and packages that depend
 on it, including Debian 13's `pass`. See the [Debian guide](docs/debian.md)
 for build requirements, a preview of removals, installation and rollback.
+For SSH and smart cards, see `man 7 tumpa-agent` and
+[running without GnuPG agents](docs/debian.md#run-without-gnupg-agents).
 
 ### From source
 
@@ -317,9 +319,9 @@ below.
 `tclig` is normally invoked by git, not directly. When git runs
 `gpg.program --detach-sign ...`, `tclig` handles it transparently.
 
-If a hardware OpenPGP card is connected and holds the signing key,
-`tclig` uses the card. Otherwise it uses the software key from the
-tumpa keystore.
+`tclig` tries a matching OpenPGP card first. A rejected PIN stops
+signing. Software fallback requires local secret material for the
+selected signing key.
 
 ### Verification
 
@@ -461,6 +463,8 @@ tcli card list       # all connected cards (ident + serial)
 
 Shows details of connected OpenPGP cards (manufacturer, serial,
 key fingerprints, PIN retry counters), similar to `gpg --card-status`.
+If another program holds the reader exclusively, see
+[Smartcard reader busy](docs/usage.md#smartcard-reader-busy).
 
 ### Custom keystore path
 
@@ -477,8 +481,8 @@ the result with `tclig --import`.
 
 ## Agent
 
-`tcli agent` runs a daemon that caches passphrases for GPG operations
-(signing, decryption) and optionally serves as an SSH agent.
+`tcli agent` caches passphrases and user PINs for Tumpa and optionally
+serves SSH clients. GnuPG's `gpg-agent` uses a separate protocol.
 
 ### GPG passphrase caching
 
@@ -486,10 +490,9 @@ the result with `tclig --import`.
 tcli agent
 ```
 
-This eliminates repeated passphrase prompts. When git calls `tcli` for
-signing, or `tpass` decrypts a password, the agent provides the cached
-passphrase instead of prompting again. The cache expires after 30
-minutes by default.
+When Git calls `tclig` for signing or `tpass` decrypts a password,
+the agent supplies cached credentials. The default cache lifetime is
+30 minutes.
 
 ### GPG + SSH agent
 
@@ -546,13 +549,18 @@ Symptoms: passphrase / smartcard PIN prompts hang or return
 "unavailable". The `setup-tumpa-agent` helper is the supported
 path on macOS; `brew services` is not.
 
-**Linux (systemd user service)** -- copy the ready-made units from
-`contrib/systemd/` and enable one:
+**Linux (systemd user service)** — the [Debian package](docs/debian.md#set-up-the-tumpa-agent)
+installs the units. Only Cargo installations need to copy them:
 
 ```bash
 mkdir -p ~/.config/systemd/user
 cp contrib/systemd/tumpa-*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
+```
+
+Enable one service:
+
+```bash
 systemctl --user enable --now tumpa-agent.service    # GPG + SSH
 # or
 systemctl --user enable --now tumpa-gpg-agent.service   # GPG only

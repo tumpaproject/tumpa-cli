@@ -15,7 +15,9 @@ use libtumpa::{Passphrase, Pin};
 use zeroize::Zeroizing;
 
 use crate::card_touch::{self, Op as TouchOp};
-use crate::gpg::sign::{prompt_card_pin, prompt_key_passphrase, verify_card_pin, CardPinError};
+use crate::gpg::sign::{
+    missing_signing_card, prompt_card_pin, prompt_key_passphrase, verify_card_pin, CardPinError,
+};
 use crate::pinentry;
 use crate::store;
 
@@ -251,18 +253,13 @@ fn sign_and_encrypt_dispatch(
 
     // Software fallback.
     if !key_info.is_secret {
-        let msg = match card_attempt {
-            Some(card_err) => format!(
+        return Err(match card_attempt {
+            Some(card_err) => anyhow!(
                 "sign+encrypt: no software secret key available for {} ({card_err})",
                 key_info.fingerprint
             ),
-            None => format!(
-                "sign+encrypt requires a software secret key for {} \
-                 and no matching card was found",
-                key_info.fingerprint
-            ),
-        };
-        return Err(anyhow!(msg));
+            None => missing_signing_card(&key_info.fingerprint),
+        });
     }
 
     let passphrase: Passphrase =

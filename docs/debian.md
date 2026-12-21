@@ -13,8 +13,8 @@ completions for their native commands.
 and `pass` packages own the command paths directly. APT removes the
 conflicting packages before Tumpa registers its alternatives. Programs
 requiring a specific `gpg` version, including the `gnupg` suite and
-`gpg-wks-client`, can be removed too. The packages leave `gpgv` and
-`gpg-agent` alone.
+`gpg-wks-client`, can be removed too. `tumpa-cli` can coexist with
+`gpgv`, `gpg-agent` and `scdaemon`.
 
 On Debian 13 (trixie), `pass` depends on `gnupg`, so replacing `gpg`
 also removes Debian's `pass`. Install both Tumpa packages to keep the
@@ -153,11 +153,76 @@ update-alternatives --display pass
 type -a gpg gpg2 pass
 ```
 
-The [systemd user units](../contrib/systemd/README.md) already point to
-`/usr/bin/tcli`. To start the optional combined agent:
+## Set up the Tumpa agent
+
+The package installs [systemd user units](../contrib/systemd/README.md)
+in `/usr/lib/systemd/user/` that run `/usr/bin/tcli`. Enable the combined
+credential cache and SSH agent as your login user:
 
 ```sh
 systemctl --user enable --now tumpa-agent.service
+export SSH_AUTH_SOCK="$(tcli socket ssh)"
+ssh-add -l
+```
+
+Check that the expected SSH keys appear. The `export` applies to the
+current shell. See `man 7 tumpa-agent` for persistent SSH setup, the
+cache lifetime and the single-purpose services.
+
+### A local service overrides the packaged unit
+
+If `ssh-add` reports a missing socket, check which unit systemd loaded:
+
+```sh
+systemctl --user show tumpa-agent.service -p FragmentPath
+systemctl --user cat tumpa-agent.service
+journalctl --user -u tumpa-agent.service -n 15 --no-pager
+```
+
+An `ExecStart` such as `tcli --cache-ttl 7200 --ssh` exits with status 2.
+The options belong after `tcli agent`. If `FragmentPath` points to a
+local copy in `~/.config/systemd/user/`, back it up and switch to the
+packaged unit:
+
+```sh
+unit=tumpa-agent.service
+file="$HOME/.config/systemd/user/$unit"
+systemctl --user disable --now "$unit"
+mv -i "$file" "$file.bak-$(date +%s)"
+systemctl --user daemon-reload
+systemctl --user enable --now "$unit"
+systemctl --user show "$unit" -p FragmentPath
+```
+
+Check for `/usr/lib/systemd/user/tumpa-agent.service`. Review any
+drop-ins shown by `systemctl --user cat` and reapply settings such as
+the [cache lifetime](../contrib/systemd/README.md#cache-lifetime).
+
+## Run without GnuPG agents
+
+Tumpa uses `pcscd` for smart cards and its own agent for cached credentials
+and SSH. GnuPG's `scdaemon` can take exclusive access to a reader even
+when `/usr/bin/gpg` runs `tclig`. To keep GnuPG installed and release
+the reader, see [Smartcard reader busy](usage.md#smartcard-reader-busy).
+
+Removing the GnuPG agents is optional and affects every user. Keep
+`gpg-agent` if applications such as `gpgsm` need its Assuan interface.
+Before removal, verify SSH access through Tumpa and review APT's plan:
+
+```sh
+apt-get -s remove gpg-agent scdaemon
+```
+
+If the removal list is acceptable and GnuPG is idle, stop your GnuPG
+agents and remove the packages. This clears GnuPG's cached credentials.
+Keep `pcscd` and a pinentry program installed.
+
+```sh
+gpgconf --kill scdaemon
+gpgconf --kill gpg-agent
+sudo apt-get remove gpg-agent scdaemon
+tcli card status
+ssh-add -l
 ```
 
 ## Switch back

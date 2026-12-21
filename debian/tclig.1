@@ -4,7 +4,7 @@ tclig, gpg, gpg2 \- use the Tumpa keystore through a subset of the GnuPG interfa
 .SH SYNOPSIS
 .B tclig
 .RI [ options ]
-.RI [ file ]
+.RI [ files " | " selectors " ...]"
 .SH DESCRIPTION
 .B tclig
 supports Git signing and verification, public-key and symmetric
@@ -29,7 +29,8 @@ to choose a different database.
 Use
 .B \-\-homedir DIR
 for an isolated
-.IR DIR/keys.db .
+.IR DIR/keys.db ,
+bypassing the default Tumpa agent.
 GnuPG configuration and keyrings are separate.
 .PP
 Use
@@ -44,10 +45,28 @@ Specify the signing key with
 .B \-u
 or
 .BR \-\-default\-key .
+For Git signatures,
+.B tclig
+tries a matching smart card first.
+It requests a software passphrase only if the selected signing key
+has local secret material.
+A rejected PIN stops signing.
+If a reader is busy, check
+.B tcli card status
+and see
+.BR tumpa\-agent (7).
+.PP
+For passphrase encryption and decryption,
 .B \-\-batch
-disables interactive symmetric passphrase prompts.
+disables interactive prompts.
+Use
+.B \-\-passphrase\-fd
+or
+.B \-\-passphrase\-file
+to supply the first line of a protected input stream or file.
+Use
 .B \-\-status\-fd
-emits records for key import/export and encryption or decryption.
+for machine-readable key management, encryption and decryption status.
 .PP
 For valid detached signatures from keys in its keystore,
 .B tclig
@@ -57,7 +76,12 @@ GnuPG's trust database is not consulted.
 .SH EXAMPLES
 .nf
 tclig \-\-show\-keys keys.asc
+tclig \-\-import public.asc
+tclig \-\-fingerprint
+tclig \-\-armor \-\-export FINGERPRINT \-o exported.asc
+tclig \-\-dearmor exported.asc
 tclig \-\-list\-keys \-\-with\-colons
+tclig \-c document.txt
 tclig \-e \-r FINGERPRINT \-o message.gpg message
 tclig \-d message.gpg
 tclig \-b \-u FINGERPRINT < message > message.sig
@@ -70,4 +94,5 @@ to read from standard input.
 .SH SEE ALSO
 .BR tcli (1),
 .BR tpass (1),
-.BR update\-alternatives (1)
+.BR update\-alternatives (1),
+.BR tumpa\-agent (7)
