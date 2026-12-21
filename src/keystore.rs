@@ -82,23 +82,22 @@ pub(crate) struct ImportedKey {
 }
 
 #[derive(Default)]
-pub(crate) struct ImportReport {
-    pub keys: Vec<ImportedKey>,
+pub(crate) struct KeyReadErrors {
     pub failed: usize,
     /// Readable inputs that did not yield any keys. A missing file is a
     /// separate I/O failure and does not produce GnuPG's NODATA record.
     pub no_data: usize,
 }
 
-impl ImportReport {
-    pub fn check(&self) -> Result<()> {
-        ensure!(self.failed == 0, "{} import(s) failed", self.failed);
+impl KeyReadErrors {
+    pub fn check(&self, action: &str) -> Result<()> {
+        ensure!(self.failed == 0, "{} {action}(s) failed", self.failed);
         Ok(())
     }
 
     fn failure(&mut self, path: &Path, err: anyhow::Error) {
         eprintln!(
-            "Failed to import from {path:?}: {}",
+            "Failed to process key from {path:?}: {}",
             sanitize_uid_for_status(&format!("{err:#}"))
         );
         self.failed += 1;
@@ -119,9 +118,9 @@ pub fn cmd_import(
     recursive: bool,
     keystore_path: Option<&PathBuf>,
 ) -> Result<()> {
-    let report = import_keys(paths, Some(recursive), keystore_path)?;
+    let (keys, errors) = import_keys(paths, Some(recursive), keystore_path)?;
     let mut imported = 0;
-    for key in &report.keys {
+    for key in &keys {
         let fp = &key.fingerprint;
         let uid = &key.uid;
         match key.change {
@@ -136,44 +135,56 @@ pub fn cmd_import(
     println!(
         "Imported {} new, {} updated, {} failed.",
         imported,
-        report.keys.len() - imported,
-        report.failed
+        keys.len() - imported,
+        errors.failed
     );
-    report.check()
+    errors.check("import")
 }
 
-/// Both CLIs merge keys identically. Only tcli accepts directories; `None`
-/// means files or stdin only. Continue after a bad input so valid keys in
-/// the same invocation are still imported, then fail after the summary.
 pub(crate) fn import_keys(
     paths: &[PathBuf],
     recursive: Option<bool>,
     keystore_path: Option<&PathBuf>,
-) -> Result<ImportReport> {
+) -> Result<(Vec<ImportedKey>, KeyReadErrors)> {
     let keystore = store::open_keystore(keystore_path)?;
-    let mut report = ImportReport::default();
+    let mut keys = Vec::new();
+    let errors = read_keys(paths, recursive, |key| {
+        keys.push(import_one_key(&keystore, key)?);
+        Ok(())
+    });
+    Ok((keys, errors))
+}
+
+/// Only tcli accepts directories. Continue after a bad file, armor block or
+/// certificate so the caller can process the remaining keys before failing.
+pub(crate) fn read_keys(
+    paths: &[PathBuf],
+    recursive: Option<bool>,
+    mut process: impl FnMut(PublicOrSecret) -> Result<()>,
+) -> KeyReadErrors {
+    let mut errors = KeyReadErrors::default();
     if paths.is_empty() {
-        import_file(&keystore, Path::new("-"), &mut report);
+        read_file(Path::new("-"), &mut process, &mut errors);
     }
     for path in paths {
         if let Some(recurse) = recursive.filter(|_| !is_stdio(path) && path.is_dir()) {
-            if let Err(e) = import_dir(&keystore, path, recurse, &mut report) {
-                report.failure(path, e);
+            if let Err(e) = read_dir(path, recurse, &mut process, &mut errors) {
+                errors.failure(path, e);
             }
         } else {
-            import_file(&keystore, path, &mut report);
+            read_file(path, &mut process, &mut errors);
         }
     }
-    Ok(report)
+    errors
 }
 
-fn import_dir(
-    keystore: &KeyStore,
+fn read_dir(
     dir: &Path,
     recursive: bool,
-    report: &mut ImportReport,
+    process: &mut impl FnMut(PublicOrSecret) -> Result<()>,
+    errors: &mut KeyReadErrors,
 ) -> Result<()> {
-    log::debug!("import_dir: scanning {:?} recursive={}", dir, recursive);
+    log::debug!("read_dir: scanning {:?} recursive={}", dir, recursive);
     let entries = std::fs::read_dir(dir).context(format!("Failed to read directory {:?}", dir))?;
 
     for entry in entries {
@@ -181,11 +192,11 @@ fn import_dir(
         let path = entry.path();
 
         if recursive && entry.file_type()?.is_dir() {
-            import_dir(keystore, &path, recursive, report)?;
+            read_dir(&path, recursive, process, errors)?;
         } else if path.is_file() && is_key_file(&path) {
-            import_file(keystore, &path, report);
+            read_file(&path, process, errors);
         } else {
-            log::trace!("import_dir: skipping {:?}", path);
+            log::trace!("read_dir: skipping {:?}", path);
         }
     }
 
@@ -199,56 +210,48 @@ fn is_key_file(path: &Path) -> bool {
     )
 }
 
-fn import_file(keystore: &KeyStore, path: &Path, report: &mut ImportReport) {
+fn read_file(
+    path: &Path,
+    process: &mut impl FnMut(PublicOrSecret) -> Result<()>,
+    errors: &mut KeyReadErrors,
+) {
     let data = match read_input(path) {
         Ok(data) => data,
-        Err(e) => return report.failure(path, e),
+        Err(e) => return errors.failure(path, e),
     };
-    let before = report.keys.len();
-    if let Err(e) = import_stream(keystore, path, &data, report) {
-        report.failure(path, e);
+    let mut found = false;
+    let result = read_stream(&data, |key| match key.and_then(&mut *process) {
+        Ok(()) => found = true,
+        Err(e) => errors.failure(path, e),
+    });
+    if let Err(e) = result {
+        errors.failure(path, e);
     }
-    if report.keys.len() == before {
-        report.no_data += 1;
+    if !found {
+        errors.no_data += 1;
     }
 }
 
-fn import_stream(
-    keystore: &KeyStore,
-    path: &Path,
-    data: &[u8],
-    report: &mut ImportReport,
-) -> Result<()> {
+fn read_stream(data: &[u8], mut visit: impl FnMut(Result<PublicOrSecret>)) -> Result<()> {
     if armor::is_binary(data) {
-        return import_keyring(keystore, path, data, report);
+        return read_keyring(data, &mut visit);
     }
     for block in armor::blocks(data)? {
         let mut decoded = Zeroizing::new(Vec::new());
         if let Err(e) = armor::decode_into(block, &mut decoded, true)
-            .and_then(|()| import_keyring(keystore, path, &decoded, report))
+            .and_then(|()| read_keyring(&decoded, &mut visit))
         {
-            report.failure(path, e);
+            visit(Err(e));
         }
     }
     Ok(())
 }
 
-fn import_keyring(
-    keystore: &KeyStore,
-    path: &Path,
-    data: &[u8],
-    report: &mut ImportReport,
-) -> Result<()> {
+fn read_keyring(data: &[u8], visit: &mut impl FnMut(Result<PublicOrSecret>)) -> Result<()> {
     let mut keys = PublicOrSecret::from_bytes_many(data)?.peekable();
     ensure!(keys.peek().is_some(), "No OpenPGP keys found");
     for key in keys {
-        match key
-            .map_err(anyhow::Error::from)
-            .and_then(|k| import_one_key(keystore, k))
-        {
-            Ok(record) => report.keys.push(record),
-            Err(e) => report.failure(path, e),
-        }
+        visit(key.map_err(Into::into));
     }
     Ok(())
 }
@@ -256,7 +259,8 @@ fn import_keyring(
 /// Check the bindings before indexing identities or merging an update.
 /// A UID can also carry other people's certifications. Requiring every
 /// signature to verify with the primary would reject those certificates.
-fn check_bindings(key: &SignedPublicKey) -> Result<()> {
+pub(crate) fn checked_public_key(key: PublicOrSecret) -> Result<SignedPublicKey> {
+    let key = into_public(key);
     let primary = &key.primary_key;
     let details = &key.details;
     if primary.version() == KeyVersion::V6
@@ -292,12 +296,12 @@ fn check_bindings(key: &SignedPublicKey) -> Result<()> {
             .verify_bindings(primary)
             .context("Invalid subkey binding")?;
     }
-    Ok(())
+    Ok(key)
 }
 
 fn import_one_key(keystore: &KeyStore, key: PublicOrSecret) -> Result<ImportedKey> {
     let data = Zeroizing::new(key.to_bytes()?);
-    check_bindings(&into_public(key))?;
+    checked_public_key(key)?;
     let info = wecanencrypt::parse_key_bytes(&data, false)?;
     let fp = &info.fingerprint;
     let present = keystore.contains(fp)?;

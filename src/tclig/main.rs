@@ -143,6 +143,9 @@ fn run(args: Args) -> anyhow::Result<()> {
             quiet,
             streams::status(status_fd)?,
         ),
+        Mode::ShowKeys { paths, listing } => {
+            gpg::keys::show_keys(&paths, listing, streams::status(status_fd)?)
+        }
         Mode::Export {
             key_ids,
             output,

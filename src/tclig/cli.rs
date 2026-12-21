@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use clap_complete::Shell;
+use tumpa_cli::gpg::keys::KeyListing;
 
 use crate::streams::PassphraseArgs;
 
@@ -49,7 +50,7 @@ pub struct Args {
     /// Verify a detached signature against one input file or stdin (`-`).
     #[clap(long, value_name = "SIGNATURE_FILE", conflicts_with_all = [
         "sign", "detach_sign", "clearsign", "encrypt", "decrypt", "list_keys",
-        "list_secret_keys", "list_config", "completions",
+        "list_secret_keys", "show_keys", "list_config", "completions",
     ])]
     pub verify: Option<PathBuf>,
 
@@ -99,6 +100,10 @@ pub struct Args {
     #[clap(long)]
     pub import: bool,
 
+    /// Show keys from files or stdin without importing them.
+    #[clap(long)]
+    pub show_keys: bool,
+
     /// Export matching public keys (all if none specified). Use -a for armor.
     #[clap(long)]
     pub export: bool,
@@ -107,7 +112,7 @@ pub struct Args {
     #[clap(long, visible_alias = "dearmour")]
     pub dearmor: bool,
 
-    /// Print key fingerprints. Repeat to include subkey fingerprints.
+    /// Print grouped fingerprints. Repeat for subkeys in keystore listings.
     #[clap(long, visible_alias = "with-fingerprint", action = clap::ArgAction::Count)]
     pub fingerprint: u8,
 
@@ -123,7 +128,7 @@ pub struct Args {
     #[clap(long, short = 'K')]
     pub list_secret_keys: bool,
 
-    /// Output in colon-delimited format (for --list-keys / --list-secret-keys).
+    /// Print key listings in colon-delimited format.
     #[clap(long)]
     pub with_colons: bool,
 
@@ -265,6 +270,10 @@ pub enum Mode {
     Import {
         paths: Vec<PathBuf>,
     },
+    ShowKeys {
+        paths: Vec<PathBuf>,
+        listing: KeyListing,
+    },
     Export {
         key_ids: Vec<String>,
         output: PathBuf,
@@ -304,8 +313,7 @@ impl TryFrom<Args> for Mode {
     fn try_from(value: Args) -> Result<Self, Self::Error> {
         let listing = value.list_keys
             || value.list_secret_keys
-            || value.fingerprint > 0
-            || value.with_subkey_fingerprint;
+            || (!value.show_keys && (value.fingerprint > 0 || value.with_subkey_fingerprint));
         // Signing + public-key encryption is a supported combination.
         // Never silently discard another action (especially a signature
         // or a recipient) when selecting a new command.
@@ -313,6 +321,7 @@ impl TryFrom<Args> for Mode {
             value.completions.is_some(),
             value.list_config,
             listing,
+            value.show_keys,
             value.import,
             value.export,
             value.dearmor,
@@ -381,9 +390,19 @@ impl TryFrom<Args> for Mode {
                 }
             });
         }
-        if value.import {
-            return Ok(Mode::Import {
-                paths: value.input_files.into_iter().map(PathBuf::from).collect(),
+        if value.import || value.show_keys {
+            let paths = value.input_files.into_iter().map(PathBuf::from).collect();
+            return Ok(if value.show_keys {
+                Mode::ShowKeys {
+                    paths,
+                    listing: KeyListing {
+                        colons: value.with_colons,
+                        grouped: value.fingerprint > 0,
+                        subkey_fingerprints: value.with_subkey_fingerprint,
+                    },
+                }
+            } else {
+                Mode::Import { paths }
             });
         }
         if value.export {

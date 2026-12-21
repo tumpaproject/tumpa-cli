@@ -10,10 +10,10 @@ use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, PublicParams};
 use rsa_pgp::traits::PublicKeyParts;
-use wecanencrypt::{KeyStore, KeySummary, KeyType};
+use wecanencrypt::{KeyInfo, KeyStore, KeySummary, KeyType};
 
 use super::io::write_output;
-use crate::keystore::{import_keys, public_key, Change};
+use crate::keystore::{checked_public_key, import_keys, public_key, read_keys, Change};
 use crate::store;
 
 /// Keep diagnostics off stdout so a pipe carries only the requested data
@@ -24,14 +24,14 @@ pub fn import(
     quiet: bool,
     mut status: impl Write,
 ) -> Result<()> {
-    let report = import_keys(paths, None, keystore_path)?;
-    let total = report.keys.len();
+    let (keys, errors) = import_keys(paths, None, keystore_path)?;
+    let total = keys.len();
     let mut imported = 0;
     let mut unchanged = 0;
     let (mut uids, mut subkeys, mut signatures, mut revocations) = (0, 0, 0, 0);
     let mut secret = 0;
     let mut new_secret = 0;
-    for key in &report.keys {
+    for key in &keys {
         let fp = &key.fingerprint;
         let id = &key.key_id;
         let uid = &key.uid;
@@ -104,7 +104,7 @@ pub fn import(
             }
         }
     }
-    for _ in 0..report.no_data {
+    for _ in 0..errors.no_data {
         writeln!(status, "[GNUPG:] NODATA 1")?;
     }
     writeln!(
@@ -113,10 +113,10 @@ pub fn import(
          {signatures} {revocations} {secret} {new_secret} {} 0 0 0",
         secret - new_secret
     )?;
-    if report.failed > 0 {
+    if errors.failed > 0 {
         writeln!(status, "{}", super::GENERAL_FAILURE)?;
     }
-    report.check()
+    errors.check("import")
 }
 
 /// Listing and export may match several keys, including expired and revoked
@@ -339,7 +339,10 @@ fn capability(kind: KeyType) -> &'static str {
     }
 }
 
-fn grouped(fingerprint: &str) -> String {
+fn format_fingerprint(fingerprint: &str, grouped: bool) -> String {
+    if !grouped {
+        return fingerprint.to_ascii_uppercase();
+    }
     let mut result = String::new();
     for (i, c) in fingerprint.chars().enumerate() {
         if i > 0 && i % 4 == 0 {
@@ -400,6 +403,25 @@ fn validity_note(revoked: bool, expiration: Option<Timestamp>) -> String {
     format!(" [{state}: {}]", expiration.strftime("%F"))
 }
 
+/// Inspect the supplied certificates without opening a keystore.
+pub fn show_keys(paths: &[PathBuf], listing: KeyListing, mut status: impl Write) -> Result<()> {
+    let mut out = io::stdout().lock();
+    let errors = read_keys(paths, None, |key| {
+        let secret = key.is_secret();
+        let certificate = checked_public_key(key)?;
+        let mut info = wecanencrypt::parse_key_bytes(&certificate.to_bytes()?, true)?;
+        info.user_ids.sort_by_key(|uid| !uid.is_primary);
+        listing.write(&mut out, &info, &certificate, secret, KeySource::File)
+    });
+    for _ in 0..errors.no_data {
+        writeln!(status, "[GNUPG:] NODATA 1")?;
+    }
+    if errors.failed > 0 {
+        writeln!(status, "{}", super::GENERAL_FAILURE)?;
+    }
+    errors.check("key listing")
+}
+
 /// Plain --list-keys keeps tclig's historical colon format. --fingerprint
 /// adds a human-readable mode; repeating it also prints subkey fingerprints.
 pub fn list_keys(
@@ -413,25 +435,64 @@ pub fn list_keys(
     let store = store::open_keystore(keystore_path)?;
     let selectors: Vec<_> = queries.iter().map(|q| Selector::parse(q)).collect();
     let keys = select_keys(&store, &selectors, secret)?;
-    let (primary, sub, kind) = if secret {
-        ("sec", "ssb", "secret")
-    } else {
-        ("pub", "sub", "public")
-    };
     if !queries.is_empty() && keys.is_empty() {
+        let kind = if secret { "secret" } else { "public" };
         let code = if secret { 17 } else { 9 };
         writeln!(status, "[GNUPG:] ERROR keylist.getkey {code}")?;
         writeln!(status, "{}", super::GENERAL_FAILURE)?;
         anyhow::bail!("error reading key: No {kind} key");
     }
     let mut out = io::stdout().lock();
-    let colons = with_colons || fingerprints == 0;
+    let listing = KeyListing {
+        colons: with_colons || fingerprints == 0,
+        grouped: true,
+        subkey_fingerprints: fingerprints > 1,
+    };
     for summary in keys {
         let (raw, key) = store.get_key(&summary.fingerprint)?;
         let certificate = public_key(raw)?;
         if !queries.is_empty() {
             writeln!(status, "[GNUPG:] KEY_CONSIDERED {} 0", key.fingerprint)?;
         }
+        listing.write(&mut out, &key, &certificate, secret, KeySource::Keystore)?;
+    }
+    Ok(())
+}
+
+pub struct KeyListing {
+    pub colons: bool,
+    pub grouped: bool,
+    pub subkey_fingerprints: bool,
+}
+
+enum KeySource {
+    File,
+    Keystore,
+}
+
+impl KeyListing {
+    fn write(
+        &self,
+        out: &mut impl Write,
+        key: &KeyInfo,
+        certificate: &SignedPublicKey,
+        secret: bool,
+        source: KeySource,
+    ) -> Result<()> {
+        let (primary, sub) = if secret {
+            ("sec", "ssb")
+        } else {
+            ("pub", "sub")
+        };
+        // File inspection has no local trust or agent state. GnuPG marks
+        // unavailable secret keys with '#' in the label or colon field 15.
+        let (uid_validity, marker, token) = match source {
+            KeySource::File if secret => ("", "#", "::#:"),
+            KeySource::File => ("", " ", ""),
+            KeySource::Keystore => ("[ unknown]", " ", ""),
+        };
+        let fingerprint = |fp: &str| format_fingerprint(fp, self.grouped);
+        let colons = self.colons;
         let (name, bits, algo) = algorithm(&certificate.primary_key);
         let caps = if key.can_primary_sign { "sc" } else { "c" };
         let validity = primary_validity(key.is_revoked, key.expiration_time);
@@ -442,7 +503,7 @@ pub fn list_keys(
                 .unwrap_or_default();
             writeln!(
                 out,
-                "{primary}:{validity}:{bits}:{algo}:{}:{}:{expiry}:::::{caps}:",
+                "{primary}:{validity}:{bits}:{algo}:{}:{}:{expiry}:::::{caps}:{token}",
                 key.key_id.to_ascii_uppercase(),
                 key.creation_time.as_second()
             )?;
@@ -450,12 +511,12 @@ pub fn list_keys(
         } else {
             writeln!(
                 out,
-                "{primary}   {name} {} [{}]{}",
+                "{primary}{marker}  {name} {} [{}]{}",
                 key.creation_time.strftime("%F"),
                 caps.to_ascii_uppercase(),
                 validity_note(key.is_revoked, key.expiration_time)
             )?;
-            writeln!(out, "      {}", grouped(&key.fingerprint))?;
+            writeln!(out, "      {}", fingerprint(&key.fingerprint))?;
         }
         for uid in key.user_ids.iter().filter(|u| !u.revoked) {
             if colons {
@@ -463,14 +524,12 @@ pub fn list_keys(
             } else {
                 writeln!(
                     out,
-                    "uid           [ unknown] {}",
+                    "uid           {uid_validity:10} {}",
                     sanitize_uid_for_status(&uid.value)
                 )?;
             }
         }
-        // pass looks specifically for `sub:` and the capabilities in field
-        // 12. Only -K uses `ssb:`, even for locally stored secret keys.
-        // get_key includes expired and revoked subkeys in packet order.
+        // Include expired and revoked subkeys so metadata stays in packet order.
         for (sk, packet) in key.subkeys.iter().zip(&certificate.public_subkeys) {
             let (name, bits, algo) = algorithm(packet);
             let caps = capability(sk.key_type);
@@ -482,7 +541,7 @@ pub fn list_keys(
                     .unwrap_or_default();
                 writeln!(
                     out,
-                    "{sub}:{validity}:{bits}:{algo}:{}:{}:{expiry}:::::{caps}:",
+                    "{sub}:{validity}:{bits}:{algo}:{}:{}:{expiry}:::::{caps}:{token}",
                     sk.key_id.to_ascii_uppercase(),
                     sk.creation_time.as_second()
                 )?;
@@ -490,21 +549,21 @@ pub fn list_keys(
             } else {
                 writeln!(
                     out,
-                    "{sub}   {name} {} [{}]{}",
+                    "{sub}{marker}  {name} {} [{}]{}",
                     sk.creation_time.strftime("%F"),
                     caps.to_ascii_uppercase(),
                     validity_note(sk.is_revoked, sk.expiration_time)
                 )?;
-                if fingerprints > 1 {
-                    writeln!(out, "      {}", grouped(&sk.fingerprint))?;
+                if self.subkey_fingerprints {
+                    writeln!(out, "      {}", fingerprint(&sk.fingerprint))?;
                 }
             }
         }
         if !colons {
             writeln!(out)?;
         }
+        Ok(())
     }
-    Ok(())
 }
 
 pub fn list_keys_colon(key_ids: &[String], keystore_path: Option<&PathBuf>) -> Result<()> {
