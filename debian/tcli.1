@@ -1,0 +1,37 @@
+.TH TCLI 1 "December 2026" "Tumpa"
+.SH NAME
+tcli \- manage OpenPGP keys, smart cards and agents
+.SH SYNOPSIS
+.B tcli
+.RB [ \-\-keystore
+.IR path ]
+.I command
+.RI [ arguments ...]
+.SH DESCRIPTION
+.B tcli
+manages the keys used by
+.BR tclig (1)
+and
+.BR tpass (1).
+Run
+.B tcli \-\-help
+for the command list or
+.B tcli command \-\-help
+for details.
+.SH EXAMPLES
+.nf
+tcli import public.asc
+tcli list
+tcli card status
+tcli agent \-\-ssh
+.fi
+.SH FILES
+.TP
+.I ~/.tumpa/keys.db
+Default keystore. Override with
+.B TUMPA_KEYSTORE
+or
+.BR \-\-keystore .
+.SH SEE ALSO
+.BR tclig (1),
+.BR tpass (1)

@@ -1,0 +1,61 @@
+.TH TCLIG 1 "December 2026" "Tumpa"
+.SH NAME
+tclig, gpg, gpg2 \- use the Tumpa keystore through a subset of the GnuPG interface
+.SH SYNOPSIS
+.B tclig
+.RI [ options ]
+.RI [ file ]
+.SH DESCRIPTION
+.B tclig
+supports Git signing and verification, encryption, decryption and
+colon-delimited key listings.
+Debian alternatives can select it for both
+.B gpg
+and
+.BR gpg2 .
+Use
+.B tclig \-\-help
+to see its options.
+.PP
+Use
+.BR tcli (1)
+to import and manage keys.
+The default keystore is
+.IR ~/.tumpa/keys.db ;
+set
+.B TUMPA_KEYSTORE
+to choose a different database.
+GnuPG configuration and keyrings are separate.
+.SH COMPATIBILITY
+Signing reads standard input and writes standard output.
+Specify the signing key with
+.B \-u
+or
+.BR \-\-default\-key .
+The options
+.B \-\-batch
+and
+.B \-\-status\-fd
+are accepted but ignored.
+.PP
+For valid detached signatures from keys in its keystore,
+.B tclig
+reports TRUST_FULLY to Git.
+Check fingerprints before importing keys.
+GnuPG's trust database is not consulted.
+.SH EXAMPLES
+.nf
+tclig \-\-list\-keys \-\-with\-colons
+tclig \-e \-r FINGERPRINT \-o message.gpg message
+tclig \-d message.gpg
+tclig \-b \-u FINGERPRINT < message > message.sig
+tclig \-\-verify message.sig message
+.fi
+.SH EXIT STATUS
+Detached verification returns 0 for a valid signature, 1 for a bad
+signature and 2 for an unknown signer. Use a dash for the data file
+to read from standard input.
+.SH SEE ALSO
+.BR tcli (1),
+.BR tpass (1),
+.BR update\-alternatives (1)

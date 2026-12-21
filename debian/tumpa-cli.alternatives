@@ -1,0 +1,8 @@
+Name: gpg
+Link: /usr/bin/gpg
+Alternative: /usr/bin/tclig
+Priority: 50
+Dependents:
+ /usr/bin/gpg2 gpg2 /usr/bin/tclig
+ /usr/share/man/man1/gpg.1.gz gpg.1.gz /usr/share/man/man1/tclig.1.gz
+ /usr/share/man/man1/gpg2.1.gz gpg2.1.gz /usr/share/man/man1/tclig.1.gz

@@ -1,0 +1,40 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/pkg-info.mk
+
+# Keep package builds and clean separate from developers' Cargo artifacts.
+export CARGO_TARGET_DIR = $(CURDIR)/target/debian-build
+
+%:
+	dh $@ --buildsystem=none
+
+override_dh_auto_build:
+	cargo build --frozen --release --bins
+	test "$$(target/debian-build/release/tcli --version)" = "tcli $(DEB_VERSION_UPSTREAM)"
+
+override_dh_auto_test:
+	cargo test --frozen --release
+
+execute_after_dh_install:
+	sed -i -e '/^# NOTE: this path assumes/,+1d' \
+		-e 's|^ExecStart=%h/.cargo/bin/tcli |ExecStart=/usr/bin/tcli |' \
+		debian/tumpa-cli/usr/lib/systemd/user/tumpa-*.service
+	chmod 0644 debian/tumpa-cli/usr/lib/systemd/user/tumpa-*.service
+	set -e; for bin in tcli tclig tpass; do \
+		pkg=tumpa-cli; opt=--completions; \
+		if [ "$$bin" = tpass ]; then pkg=tpass; fi; \
+		if [ "$$bin" = tcli ]; then opt=completions; fi; \
+		share=debian/$$pkg/usr/share; exe=debian/$$pkg/usr/bin/$$bin; \
+		install -d $$share/bash-completion/completions \
+			$$share/zsh/vendor-completions $$share/fish/vendor_completions.d; \
+		$$exe $$opt bash > $$share/bash-completion/completions/$$bin; \
+		$$exe $$opt zsh > $$share/zsh/vendor-completions/_$$bin; \
+		$$exe $$opt fish > $$share/fish/vendor_completions.d/$$bin.fish; \
+	done
+
+# The user chooses one of the mutually exclusive agent units.
+override_dh_installsystemduser:
+	dh_installsystemduser --no-enable
+
+# The Cargo release profile emits no DWARF for dwz to optimize.
+override_dh_dwz:

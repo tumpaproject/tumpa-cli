@@ -22,6 +22,15 @@ build:
 release:
     cargo build --release
 
+# Build the tumpa-cli and tpass Debian packages in the parent directory.
+deb:
+    cargo fetch --locked --target "$(rustc --print host-tuple)"
+    dpkg-buildpackage --build=binary --no-sign
+
+# Exercise the built packages on Debian stable and testing in containers.
+test-deb:
+    ./tests/test_debian.sh
+
 # Run clippy linter
 lint:
     cargo clippy

@@ -1,6 +1,6 @@
 //! GPG-shape verify wrapper.
 //!
-//! Reads stdin + signature file, delegates the parse/lookup/verify to
+//! Reads the payload and signature file, delegates the parse/lookup/verify to
 //! `libtumpa::verify::verify_detached`, then formats the result as the
 //! `[GNUPG:]` status lines git/pass expect.
 
@@ -14,9 +14,9 @@ use crate::store;
 
 /// Verify a detached signature.
 ///
-/// Reads signed data from stdin, reads signature from file,
-/// looks up the signer in the tumpa keystore, and outputs
-/// GNUPG-compatible status lines for git.
+/// Reads the signed data from `data`, looks up the signer in the Tumpa
+/// keystore and outputs GNUPG-compatible status lines for Git. Only a
+/// valid signature succeeds; an unknown signer returns [`libtumpa::Error::KeyNotFound`].
 pub fn verify(
     mut data: impl Read,
     mut out: impl Write,
@@ -28,7 +28,7 @@ pub fn verify(
 
     let mut buffer = Vec::new();
     data.read_to_end(&mut buffer)
-        .context("Failed to read data from stdin")?;
+        .context("Failed to read signed data")?;
 
     let sig_bytes =
         std::fs::read(sig_path).context(format!("Failed to read signature file {:?}", sig_path))?;
@@ -45,8 +45,8 @@ pub fn verify(
             // unknown key.
             log::info!("Certificate not found for key ID {}", key_id);
             writeln!(out, "\n[GNUPG:] ERRSIG {}", key_id)?;
-            write!(out, "[GNUPG:] NO_PUBKEY {}", key_id)?;
-            Ok(())
+            writeln!(out, "[GNUPG:] NO_PUBKEY {}", key_id)?;
+            Err(libtumpa::Error::KeyNotFound(key_id).into())
         }
         VerifyOutcome::Good {
             key_info,

@@ -1,0 +1,9 @@
+/.debhelper/
+/*.debhelper
+/*.debhelper.log
+/*.substvars
+/debhelper-build-stamp
+/files
+/tmp/
+/tpass/
+/tumpa-cli/

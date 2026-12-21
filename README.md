@@ -155,6 +155,18 @@ echo 'SSH_AUTH_SOCK=${XDG_RUNTIME_DIR}/tcli-ssh.sock' \
 
 ## Installation
 
+### Debian packages
+
+Run `just deb` to build `tumpa-cli` and the optional `tpass` package.
+Installing `tumpa-cli` replaces the system `gpg` and `gpg2` commands
+with `tclig`. Installing `tpass` also replaces `pass` and requires the
+matching `tumpa-cli` version.
+
+**Check compatibility and migrate your keys first.** `tclig` supports a
+subset of GnuPG options. APT can remove `gnupg` and packages that depend
+on it, including Debian 13's `pass`. See the [Debian guide](docs/debian.md)
+for build requirements, a preview of removals, installation and rollback.
+
 ### From source
 
 ```

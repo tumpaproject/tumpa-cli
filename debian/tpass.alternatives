@@ -1,0 +1,6 @@
+Name: pass
+Link: /usr/bin/pass
+Alternative: /usr/bin/tpass
+Priority: 50
+Dependents:
+ /usr/share/man/man1/pass.1.gz pass.1.gz /usr/share/man/man1/tpass.1.gz
