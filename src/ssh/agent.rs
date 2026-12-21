@@ -198,7 +198,7 @@ impl TumpaBackend {
                         log::error!("PIV signing failed: {:#}", piv::pcsc_error(e));
                         AgentError::Failure
                     }),
-                Key::OpenPgp(key) => {
+                Key::OpenPgp(key, _) => {
                     *connection = piv::Connection::default();
                     self.sign_with_card(&reader.name, &key, &request)
                 }

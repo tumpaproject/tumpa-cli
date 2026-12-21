@@ -72,6 +72,8 @@ class DualReader(Reader):
         if cmd[1] == 0xCA:
             if cmd[2:4] != b"\x00\x6e":
                 return b"\x6a\x88"
+            if self.mode == "read-failure":
+                return b"\x6f\x00"
             aid = bytes.fromhex("d2760001240103040006") + struct.pack(
                 ">IH", self.serial, 0
             )
@@ -116,7 +118,6 @@ def exercise(home):
     gpg("--quick-add-key", fp, "rsa2048", "auth", "1d")
     Path("login.pub").write_bytes(gpg("--export-ssh-key", fp))
     Path("public.pgp").write_bytes(gpg("--export", fp))
-    run(TCLI, "import", "public.pgp", env=env)
     run("git", "init", "-q")
     run("git", "config", "user.name", "Tester")
     run("git", "config", "user.email", "test@example.invalid")
@@ -127,14 +128,30 @@ def exercise(home):
         Path("piv.pub").write_bytes(card.public() + b"\n")
         with agent(env, "agent", "--ssh", "--piv-key", "9a=" + card.fingerprint()):
             identities = run("ssh-add", "-L")
+            assert b"ssh-rsa" not in identities and card.public() in identities
+            run("ssh-add", "-T", "piv.pub")
+            run(TCLI, "import", "public.pgp", env=env)
+            identities = run("ssh-add", "-L")
             assert b"ssh-rsa" in identities and card.public() in identities
+            run("ssh-add", "-T", "piv.pub")
+            assert (card.verifies, card.signatures) == (1, 2)
+
+            # A direct signing request can arrive before the next listing.
+            run(TCLI, "delete", "--force", fp, env=env)
+            assert b"ssh-rsa" not in run("ssh-add", "-L")
+            run(TCLI, "import", "public.pgp", env=env)
             run("ssh-add", "-T", "login.pub", "piv.pub", "piv.pub")
-            assert (card.authentications, card.verifies, card.signatures) == (1, 1, 2)
+            assert (card.authentications, card.verifies, card.signatures) == (1, 2, 4)
             commit = run("git", "commit-tree", "-S" + fp, tree, "-m", "test", env=env)
             run("git", "-c", "gpg.program=gpg", "verify-commit", commit.strip())
             assert card.git_signatures == 1
             run("ssh-add", "-T", "piv.pub", "login.pub")
-            assert (card.authentications, card.verifies, card.signatures) == (2, 2, 3)
+            assert (card.authentications, card.verifies, card.signatures) == (2, 3, 5)
+        with agent(env, "ssh-agent", "--piv-key", "9a=" + card.fingerprint()):
+            card.mode = "read-failure"
+            assert b"ssh-rsa" not in run("ssh-add", "-L")
+            card.mode = ""
+            run("ssh-add", "-T", "login.pub")
         card.shutdown()
 
 

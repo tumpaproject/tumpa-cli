@@ -73,12 +73,13 @@ class Reader(socketserver.ThreadingUnixStreamServer):
         self.serial = serial
         self.key = ec.generate_private_key(ec.SECP256R1())
         self.cert = None
+        self.metadata = True
         self.mode = ""
         self.origin = 1
         self.policies = b"\x02\x02"
         self.verified = self.selected = self.active = False
         self.piv_selections = 0
-        self.verifies = self.signatures = 0
+        self.pin_checks = self.verifies = self.signatures = 0
         self.started = threading.Event()
         self.touch = threading.Event()
         self.touch.set()
@@ -110,7 +111,7 @@ class Reader(socketserver.ThreadingUnixStreamServer):
         if cmd[1] == 0xF8:
             return struct.pack(">I", self.serial) + OK
         if cmd[1] == 0xF7:
-            if self.mode == "legacy":
+            if not self.metadata:
                 return b"\x6d\x00"
             if cmd[3] != self.slot:
                 return b"\x6a\x88"
@@ -130,7 +131,8 @@ class Reader(socketserver.ThreadingUnixStreamServer):
                 + OK
             )
         if cmd[1] == 0xCB:
-            if self.cert is None or cmd[7:10] != bytes.fromhex("5fc105"):
+            tags = {0x9A: b"\x5f\xc1\x05", 0x9E: b"\x5f\xc1\x01"}
+            if self.cert is None or cmd[7:10] != tags.get(self.slot):
                 return MISSING
             self.remaining = self.cert[190:]
             return self.cert[:190] + (b"\x61\x00" if self.remaining else OK)
@@ -138,6 +140,7 @@ class Reader(socketserver.ThreadingUnixStreamServer):
             return self.remaining + OK
         if cmd[:4] == bytes.fromhex("00200080"):
             if len(cmd) == 4:
+                self.pin_checks += 1
                 if self.mode == "blocked":
                     return b"\x69\x83"
                 return OK if self.verified else b"\x63\xc3"
@@ -146,8 +149,9 @@ class Reader(socketserver.ThreadingUnixStreamServer):
             return OK if self.verified else b"\x63\xc2"
         assert cmd[:4] == bytes([0, 0x87, 0x11, self.slot])
         assert cmd[4:11] == bytes.fromhex("267c2482008120")
-        assert self.verified or self.policies[0] == 1
         self.signatures += 1
+        if not self.verified and self.policies[0] != 1:
+            return b"\x69\x82"
         self.started.set()
         assert self.touch.wait(10)
         if self.mode == "removed":
@@ -237,10 +241,11 @@ def setup(home):
 echo OK
 while read -r line; do
     case "$line" in
+        'SETDESC '*) desc=$line ;;
         'SETPROMPT PIV PIN') prompt=1 ;;
         GETPIN)
             test "$prompt" = 1 || exit 1
-            echo prompt >> prompts
+            echo "$desc" >> prompts
             read -r pin < pin
             if test "$pin" = cancel; then
                 echo 'D 816234'
@@ -305,7 +310,7 @@ def exercise(home):
     a.mode = ""
     a.cert = certificate(b.key)
     assert b"disagree" in piv("status", "9a", success=False)
-    a.mode = "legacy"
+    a.metadata = False
     point = a.key.public_key().public_bytes(
         serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
     )
@@ -332,7 +337,7 @@ def exercise(home):
         reject(public, 2)
         assert not Path("prompts").exists() and a.verifies == a.signatures == 0
         run("ssh-add", "-T", "a.pub")
-        a.mode = ""
+        a.metadata = True
         a.cert = None
         run("ssh-add", "-l")
         run("ssh-add", "-T", "a.pub")
@@ -350,7 +355,7 @@ def exercise(home):
         assert a.verifies == 2
         a.mode = "blocked"
         reject(public)
-        assert Path("prompts").read_text().count("prompt") == 3
+        assert len(Path("prompts").read_text().splitlines()) == 3
         a.mode = ""
         Path("pin").write_text("816234\n")
         run("ssh-add", "-T", "a.pub")
@@ -430,7 +435,54 @@ def exercise(home):
         reader.server_close()
 
 
+def card_authentication(home):
+    env = setup(home)
+    with Reader(home / "A", 0x9E, 30) as card:
+        card.metadata = False
+        card.cert = certificate(card.key)
+        card.policies = b"\x01\x01"
+        card.mode = "blocked"
+        Path("auth.pub").write_bytes(card.public() + b"\n")
+        pin = Path("pin")
+        prompts = Path("prompts")
+        pin.write_text("cancel\n")
+        with agent(env, "ssh-agent", "--piv-key", "9E=" + card.fingerprint()):
+            run("ssh-add", "-T", "auth.pub")
+            assert card.pin_checks == 0 and not prompts.exists()
+
+            card.mode = "timeout"
+            reject(card.public())
+            assert card.signatures == 2 and card.verifies == 0
+            (description,) = prompts.read_text().splitlines()
+            assert "touch may have timed out" in description
+            assert "retry this signature once" in description
+
+            card.policies = b"\x02\x01"
+            card.mode = "blocked"
+            reject(card.public())
+            assert len(prompts.read_text().splitlines()) == 1
+
+            card.mode = ""
+            pin.write_text("123456\n")
+            reject(card.public())
+            assert (card.signatures, card.verifies) == (4, 1)
+            pin.write_text("816234\n")
+            run("ssh-add", "-T", "auth.pub")
+            assert (card.signatures, card.verifies) == (6, 2)
+
+            card.mode = "timeout"
+            reject(card.public())
+            assert (card.signatures, card.verifies) == (7, 2)
+            card.verified = False
+            reject(card.public())
+            assert (card.signatures, card.verifies) == (9, 3)
+            assert len(prompts.read_text().splitlines()) == 4
+        card.shutdown()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        card_authentication(Path(tmp))
     print("PIV status, export, standalone and combined agents: OK")

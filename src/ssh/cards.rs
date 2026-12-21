@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, TryLockError};
 use anyhow::{anyhow, ensure, Context, Result};
 use card_backend_pcsc::PcscBackend;
 use openpgp_card::ocard::crypto::{HashAlgo, SigningAlgo};
-use openpgp_card::ocard::KeyType;
-use openpgp_card::{state::Open, Card};
+use openpgp_card::ocard::{KeyType, StatusBytes};
+use openpgp_card::{Card, Error as CardError};
 use ssh_agent_lib::proto::Identity;
 use ssh_key::public::KeyData;
 use ssh_key::{Algorithm, PublicKey};
@@ -38,24 +38,35 @@ pub(super) struct OpenPgp {
     pub ident: String,
     pub holder: Option<String>,
     fingerprint: String,
-    public: KeyData,
     touch: bool,
 }
 
-fn openpgp(reader: &CStr) -> Result<Card<Open>> {
+fn openpgp_backend(reader: &CStr) -> Result<PcscBackend> {
     let context = pcsc::Context::establish(pcsc::Scope::User)?;
-    let backend = PcscBackend::from_pcsc_reader(&context, reader, None)?;
-    Ok(Card::new(backend)?)
+    Ok(PcscBackend::from_pcsc_reader(&context, reader, None)?)
 }
 
-impl OpenPgp {
-    fn read(reader: &CStr, path: Option<&PathBuf>) -> Result<Self> {
-        let mut card = openpgp(reader)?;
+#[derive(Clone, Default)]
+enum OpenPgpSlot {
+    #[default]
+    Unread,
+    Empty,
+    Present(OpenPgp),
+}
+
+impl OpenPgpSlot {
+    fn read(reader: &CStr) -> Result<Self> {
+        let mut card = match Card::new(openpgp_backend(reader)?) {
+            Err(CardError::CardStatus(StatusBytes::FileOrApplicationNotFound)) => {
+                return Ok(Self::Empty);
+            }
+            result => result?,
+        };
         let mut tx = card.transaction()?;
         let ident = tx.application_identifier()?.ident();
-        let fingerprint = tx
-            .fingerprint(KeyType::Authentication)?
-            .context("no authentication key")?;
+        let Some(fingerprint) = tx.fingerprint(KeyType::Authentication)? else {
+            return Ok(Self::Empty);
+        };
         let fingerprint = hex::encode_upper(fingerprint.as_bytes());
         let holder = tx.cardholder_name().ok();
         let uif = tx.user_interaction_flag(KeyType::Authentication);
@@ -76,18 +87,22 @@ impl OpenPgp {
                 true
             }
         };
-        let data = store::open_keystore(path)?
-            .find_by_subkey_fingerprint(&fingerprint)?
-            .context("OpenPGP authentication key missing from keystore")?;
-        let line = wecanencrypt::get_ssh_pubkey(&data, Some(&ident))?;
-        let public = PublicKey::from_openssh(&line)?.key_data().clone();
-        Ok(Self {
+        Ok(Self::Present(OpenPgp {
             ident,
             holder,
             fingerprint,
-            public,
             touch,
-        })
+        }))
+    }
+}
+
+impl OpenPgp {
+    fn public_key(&self, path: Option<&PathBuf>) -> Result<KeyData> {
+        let data = store::open_keystore(path)?
+            .find_by_subkey_fingerprint(&self.fingerprint)?
+            .context("OpenPGP authentication key missing from keystore")?;
+        let line = wecanencrypt::get_ssh_pubkey(&data, Some(&self.ident))?;
+        Ok(PublicKey::from_openssh(&line)?.key_data().clone())
     }
 
     pub fn authenticate(
@@ -97,7 +112,7 @@ impl OpenPgp {
         algorithm: &Algorithm,
         data: &[u8],
     ) -> Result<Vec<u8>> {
-        let mut card = openpgp(reader)?;
+        let mut card = Card::new(openpgp_backend(reader)?)?;
         let mut tx = card.transaction()?;
         let fp = tx
             .fingerprint(KeyType::Authentication)?
@@ -128,15 +143,15 @@ impl OpenPgp {
 }
 
 pub(super) enum Key {
-    OpenPgp(OpenPgp),
+    OpenPgp(OpenPgp, KeyData),
     Piv(piv::Key),
 }
 
 impl Key {
     pub fn identity(&self) -> Identity {
         match self {
-            Self::OpenPgp(key) => Identity {
-                pubkey: key.public.clone(),
+            Self::OpenPgp(key, public) => Identity {
+                pubkey: public.clone(),
                 comment: format!("card:{}", key.ident),
             },
             Self::Piv(key) => Identity {
@@ -156,7 +171,8 @@ struct ReaderId {
 
 #[derive(Default)]
 struct Keys {
-    openpgp: Option<OpenPgp>,
+    openpgp: OpenPgpSlot,
+    openpgp_public: Option<KeyData>,
     piv: Vec<piv::Key>,
 }
 
@@ -174,34 +190,46 @@ impl Reader {
             Err(_) => return Err(anyhow!("card operation lock failed")),
         };
         let piv = provider.discover(&self.name, &mut connection);
-        // Selecting OpenPGP can end a PIV PIN ONCE session. Keep its public
-        // identity while the same token and configured keys remain present.
+        // Selecting OpenPGP can end a PIV PIN ONCE session. Reuse the card's
+        // fingerprint, but retry a missing certificate in the local keystore.
+        let mut openpgp = {
+            let keys = self
+                .keys
+                .lock()
+                .map_err(|_| anyhow!("card identity lock failed"))?;
+            if !piv.is_empty()
+                && keys.piv.len() == piv.len()
+                && keys.piv.iter().zip(&piv).all(|(a, b)| a.same_identity(b))
+            {
+                keys.openpgp.clone()
+            } else {
+                OpenPgpSlot::Unread
+            }
+        };
+        if matches!(openpgp, OpenPgpSlot::Unread) {
+            *connection = piv::Connection::default();
+            openpgp = OpenPgpSlot::read(&self.name).unwrap_or_else(|e| {
+                log::debug!("OpenPGP discovery: {e:#}");
+                OpenPgpSlot::Unread
+            });
+        }
+        let openpgp_public = match &openpgp {
+            OpenPgpSlot::Present(key) => key
+                .public_key(path)
+                .inspect_err(|e| log::debug!("OpenPGP keystore lookup: {e:#}"))
+                .ok()
+                .filter(|public| !provider.reserves(public)),
+            _ => None,
+        };
         let mut keys = self
             .keys
             .lock()
             .map_err(|_| anyhow!("card identity lock failed"))?;
-        if !piv.is_empty()
-            && keys.piv.len() == piv.len()
-            && keys.piv.iter().zip(&piv).all(|(a, b)| a.same_identity(b))
-        {
-            keys.piv = piv;
-            return Ok(());
-        }
-        drop(keys);
-        *connection = piv::Connection::default();
-        let openpgp = match OpenPgp::read(&self.name, path) {
-            Ok(key) if !provider.reserves(&key.public) => Some(key),
-            Ok(_) => None,
-            Err(e) => {
-                log::debug!("OpenPGP discovery: {e:#}");
-                None
-            }
+        *keys = Keys {
+            openpgp,
+            openpgp_public,
+            piv,
         };
-        keys = self
-            .keys
-            .lock()
-            .map_err(|_| anyhow!("card identity lock failed"))?;
-        *keys = Keys { openpgp, piv };
         Ok(())
     }
 }
@@ -252,7 +280,7 @@ impl Cards {
         let removed = std::mem::replace(&mut *active, next);
         drop(active);
         for reader in removed.values() {
-            if let Some(key) = &reader
+            if let OpenPgpSlot::Present(key) = &reader
                 .keys
                 .lock()
                 .map_err(|_| anyhow!("card identity lock failed"))?
@@ -282,8 +310,9 @@ impl Cards {
                 .keys
                 .lock()
                 .map_err(|_| anyhow!("card identity lock failed"))?;
-            if let Some(key) = &keys.openpgp {
-                targets.push((reader.clone(), Key::OpenPgp(key.clone())));
+            if let (OpenPgpSlot::Present(key), Some(public)) = (&keys.openpgp, &keys.openpgp_public)
+            {
+                targets.push((reader.clone(), Key::OpenPgp(key.clone(), public.clone())));
             }
             targets.extend(
                 keys.piv

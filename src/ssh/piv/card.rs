@@ -93,6 +93,17 @@ impl Transaction<'_> {
             command = &next;
         }
     }
+
+    fn sign(&self, key: &Key, digest: &[u8; 32]) -> Result<(u16, Vec<u8>)> {
+        let slot = key.slot.key_ref();
+        if !matches!(key.touch, Some(TouchPolicy::Never | TouchPolicy::Default)) {
+            let fingerprint = key.fingerprint().to_string();
+            tokio::task::spawn_blocking(move || {
+                crate::notify::piv_touch_prompt(slot, &fingerprint)
+            });
+        }
+        self.exchange(&piv::general_auth_sign(KeyAlg::EccP256.id(), slot, digest))
+    }
 }
 
 #[derive(Default)]
@@ -258,12 +269,18 @@ fn needs_pin(tx: &Transaction<'_>, key: &Key) -> Result<bool> {
     }
 }
 
-fn prompt(key: &Key) -> Result<Zeroizing<String>> {
-    let description = format!(
+fn prompt(key: &Key, retry: bool) -> Result<Zeroizing<String>> {
+    let mut description = format!(
         "PIV {:02X} — SSH signature\n{}",
         key.slot.key_ref(),
         key.fingerprint()
     );
+    if retry {
+        description.push_str(
+            "\nThe key may require a PIN, or touch may have timed out.\n\
+             Enter your PIN to retry this signature once, or cancel.",
+        );
+    }
     match run_pinentry(&description, "PIV PIN", None) {
         PromptOutcome::Got(pin) => Ok(pin),
         PromptOutcome::Cancelled => bail!("PIV PIN entry cancelled"),
@@ -282,36 +299,43 @@ impl Connection {
             })
     }
 
-    fn sign_digest(&mut self, expected: &Key, digest: &[u8; 32]) -> Result<ssh_key::Signature> {
-        let mut tx = self.begin()?;
-        let mut key = expected.check(&tx)?;
-        if needs_pin(&tx, &key)? {
-            drop(tx);
-            let pin = prompt(&key)?;
-            let verify = Zeroizing::new(
-                piv::verify_pin(pin.as_bytes())
-                    .map_err(|_| anyhow::anyhow!("PIV PIN must be 6–8 bytes"))?,
-            );
-            drop(pin);
-            tx = self.begin()?;
-            key = expected.check(&tx)?;
-            match tx.exchange(&verify)?.0 {
-                piv::SW_OK => {}
-                0x63c0 | piv::SW_AUTH_BLOCKED => bail!("PIV PIN is blocked"),
-                sw @ 0x63c1..=0x63cf => bail!("PIV PIN rejected ({} tries remaining)", sw & 15),
-                status => bail!("PIV verification failed ({status:04X})"),
+    fn request_signature(&mut self, expected: &Key, digest: &[u8; 32]) -> Result<(u16, Vec<u8>)> {
+        let tx = self.begin()?;
+        let key = expected.check(&tx)?;
+        // A certificate-only 9E key can sign even when the shared PIN is blocked.
+        let unknown_9e = key.slot == Slot::CardAuthentication && key.pin.is_none();
+        if unknown_9e {
+            let (status, data) = tx.sign(&key, digest)?;
+            let offer_retry = status == piv::SW_SECURITY_NOT_SATISFIED
+                && data.is_empty()
+                && needs_pin(&tx, &key)?;
+            if !offer_retry {
+                return Ok((status, data));
             }
+        } else if !needs_pin(&tx, &key)? {
+            return tx.sign(&key, digest);
         }
-        if !matches!(key.touch, Some(TouchPolicy::Never | TouchPolicy::Default)) {
-            let slot = key.slot.key_ref();
-            let fingerprint = key.fingerprint().to_string();
-            tokio::task::spawn_blocking(move || {
-                crate::notify::piv_touch_prompt(slot, &fingerprint)
-            });
-        }
-        let command = piv::general_auth_sign(KeyAlg::EccP256.id(), key.slot.key_ref(), digest);
-        let (status, data) = tx.exchange(&command)?;
         drop(tx);
+        let pin = prompt(&key, unknown_9e)?;
+        let verify = Zeroizing::new(
+            piv::verify_pin(pin.as_bytes())
+                .map_err(|_| anyhow::anyhow!("PIV PIN must be 6–8 bytes"))?,
+        );
+        drop(pin);
+        let tx = self.begin()?;
+        let key = expected.check(&tx)?;
+        match tx.exchange(&verify)?.0 {
+            piv::SW_OK => {}
+            0x63c0 | piv::SW_AUTH_BLOCKED => bail!("PIV PIN is blocked"),
+            sw @ 0x63c1..=0x63cf => bail!("PIV PIN rejected ({} tries remaining)", sw & 15),
+            status => bail!("PIV verification failed ({status:04X})"),
+        }
+        drop(verify);
+        tx.sign(&key, digest)
+    }
+
+    fn sign_digest(&mut self, key: &Key, digest: &[u8; 32]) -> Result<ssh_key::Signature> {
+        let (status, data) = self.request_signature(key, digest)?;
         match status {
             piv::SW_OK => {}
             piv::SW_SECURITY_NOT_SATISFIED => {
