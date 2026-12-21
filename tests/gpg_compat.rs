@@ -696,7 +696,7 @@ fn symmetric_passphrase_and_payload_can_share_stdin() {
     ));
     assert!(ciphertext.starts_with(b"-----BEGIN PGP MESSAGE-----"));
     fs::write(home.join("message.asc"), &ciphertext).unwrap();
-    fs::write(home.join("pw"), b" a passphrase\xff \r\nignored\n").unwrap();
+    fs::write(home.join("pw"), b" a passphrase\xff \nignored\n").unwrap();
     let decrypted = tclig(
         home,
         &[

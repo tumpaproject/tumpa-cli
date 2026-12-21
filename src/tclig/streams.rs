@@ -51,6 +51,7 @@ impl PassphraseArgs {
         ensure!(n <= 65536, "Passphrase line too long");
         if line.ends_with(b"\n") {
             line.pop();
+            #[cfg(windows)]
             if line.ends_with(b"\r") {
                 line.pop();
             }

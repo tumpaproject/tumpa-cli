@@ -46,14 +46,13 @@ default = []
 experimental = []
 
 [dependencies]
-wecanencrypt = { version = "0.18.0", features = ["keystore", "card-pcsc", "network"] }
-libtumpa = { version = "0.5.0", features = ["card", "network"] }
+wecanencrypt = { version = "0.19.0", features = ["keystore", "card-pcsc", "network"] }
+libtumpa = { git = "https://github.com/tumpaproject/libtumpa.git", rev = "dac204d96dcb0415463886ac00faa9b1ffb8f1e9", features = ["card", "network"] }
 # Must match wecanencrypt's pgp dependency exactly -- both crates parse
 # detached signatures using pgp::composed::DetachedSignature, and a version
 # mismatch could cause parser disagreement (see verify.rs dual-parse note).
-pgp = "0.22.0"
-# OsRng must match pgp's rand 0.8 and the SSH key tests.
-rand_core = { version = "0.6", features = ["getrandom"] }
+pgp = "0.23.0"
+rand = "0.10"
 tempfile = "3"
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
@@ -76,6 +75,7 @@ ssh-key = { version = "0.6", features = ["p256", "p384", "p521", "ed25519", "rsa
 # rsa-sha2-256 flag -- ssh-key's built-in RSA Signer is SHA-512 only.
 # Must stay on the same 0.9.x line as ssh-key's rsa dependency.
 rsa = "0.9"
+rsa_pgp = { package = "rsa", version = "0.10" }
 signature = "2"
 tokio = { version = "1", features = ["full"] }
 sha2 = "0.10"
@@ -111,6 +111,8 @@ notify-rust = "4"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [dev-dependencies]
+# ssh-key uses rand_core 0.6 for test key generation.
+rand_core = { version = "0.6", features = ["getrandom"] }
 # Must resolve to the same version wecanencrypt uses: the
 # card_pin_error_classification test drives real openpgp-card errors
 # through wecanencrypt's From<openpgp_card::Error> conversion to prove
@@ -118,3 +120,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # on the error's Display text, so a version skew would test the wrong
 # strings).
 openpgp-card = "0.7.4"
+
+[patch.crates-io]
+wecanencrypt = { git = "https://github.com/kushaldas/wecanencrypt.git", rev = "1b446e0998fa3211e64a29d616adb97c0d42f803" }

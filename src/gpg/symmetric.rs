@@ -11,7 +11,6 @@ use pgp::composed::{DecryptionOptions, Edata, Esk, Message, MessageBuilder, TheR
 use pgp::crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm};
 use pgp::packet::{PacketTrait, ProtectedDataConfig, SymEncryptedProtectedDataConfig};
 use pgp::types::{Password, StringToKey};
-use rand_core::OsRng;
 use zeroize::Zeroizing;
 
 use super::io::{default_output, write_output};
@@ -96,17 +95,18 @@ pub fn encrypt(
     // Use a fresh salt and the maximum encoded iterated S2K count.
     write_output(output.unwrap_or(&default), options.overwrite, |out| {
         let cipher = SymmetricKeyAlgorithm::AES256;
-        let s2k = StringToKey::new_iterated(OsRng, HashAlgorithm::Sha512, u8::MAX);
+        let mut rng = rand::rng();
+        let s2k = StringToKey::new_iterated(&mut rng, HashAlgorithm::Sha512, u8::MAX);
         need_passphrase(&mut status, cipher, &s2k)?;
         let password = options.password(true, &mut status)?;
         // Keep the source path out of the OpenPGP literal data.
-        let mut builder = MessageBuilder::from_reader("", reader).seipd_v1(OsRng, cipher);
+        let mut builder = MessageBuilder::from_reader("", reader).seipd_v1(&mut rng, cipher);
         builder.encrypt_with_password(s2k, &password)?;
         writeln!(status, "[GNUPG:] BEGIN_ENCRYPTION 2 {}", u8::from(cipher))?;
         if armor {
-            builder.to_armored_writer(OsRng, Default::default(), out)?;
+            builder.to_armored_writer(&mut rng, Default::default(), out)?;
         } else {
-            builder.to_writer(OsRng, out)?;
+            builder.to_writer(&mut rng, out)?;
         }
         Ok(())
     })?;

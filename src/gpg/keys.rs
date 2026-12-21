@@ -9,7 +9,7 @@ use pgp::composed::SignedPublicKey;
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, PublicParams};
-use rsa::traits::PublicKeyParts;
+use rsa_pgp::traits::PublicKeyParts;
 use wecanencrypt::{KeyStore, KeySummary, KeyType};
 
 use super::io::write_output;
@@ -257,23 +257,22 @@ pub fn export(
     let store = store::open_keystore(keystore_path)?;
     let keys = export_keys(&store, queries)?;
     let count = keys.len();
-    if count == 0 {
-        if !quiet {
-            eprintln!("gpg: WARNING: nothing exported");
-        }
-    } else {
-        write_output(output, overwrite, |mut out| {
+    if count == 0 && !quiet {
+        eprintln!("gpg: WARNING: nothing exported");
+    }
+    write_output(output, overwrite, |mut out| {
+        if count > 0 {
             if armored {
                 armor::write(&keys, BlockType::PublicKey, &mut out, None, false)?;
             } else {
                 keys.to_writer(&mut out)?;
             }
-            Ok(())
-        })?;
-        for key in &keys {
-            let fp = hex::encode_upper(key.fingerprint().as_bytes());
-            writeln!(status, "[GNUPG:] EXPORTED {fp}")?;
         }
+        Ok(())
+    })?;
+    for key in &keys {
+        let fp = hex::encode_upper(key.fingerprint().as_bytes());
+        writeln!(status, "[GNUPG:] EXPORTED {fp}")?;
     }
     writeln!(status, "[GNUPG:] EXPORT_RES {count} 0 {count}")?;
     Ok(())
@@ -366,15 +365,15 @@ fn algorithm(packet: &impl KeyDetails) -> (String, usize, u8) {
     };
     let (name, bits) = match packet.public_params() {
         PublicParams::RSA(rsa) => {
-            let bits = rsa.key.n().bits();
+            let bits = rsa.key.n().bit_width() as usize;
             (format!("rsa{bits}"), bits)
         }
         PublicParams::DSA(dsa) => {
-            let bits = dsa.key.components().p().bits();
+            let bits = dsa.key.components().p().bit_width() as usize;
             (format!("dsa{bits}"), bits)
         }
         PublicParams::ECDSA(p) => curve(p.curve()),
-        PublicParams::ECDH(p) => curve(p.curve()),
+        PublicParams::ECDH(p) => curve(p.curve_params.curve()),
         PublicParams::EdDSALegacy(p) => curve(p.curve()),
         PublicParams::Ed25519(_) => ("ed25519".into(), 255),
         PublicParams::X25519(_) => ("x25519".into(), 255),

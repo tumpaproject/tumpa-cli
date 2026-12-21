@@ -29,7 +29,8 @@ fi
 printf '%s\n' 'disposable test passphrase' > passphrase
 g() {
     "$gpg" --batch --yes --no-symkey-cache --pinentry-mode loopback \
-        --passphrase-file passphrase "$@"
+        --passphrase-file passphrase \
+        --default-preference-list 'AES256 SHA256 ZLIB' "$@"
 }
 t() {
     "$tclig" --batch --homedir "$tmp/tumpa" "$@"
