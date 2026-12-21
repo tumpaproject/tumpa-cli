@@ -1,7 +1,8 @@
 mod cli;
 
-use std::io::{stderr, stdin, stdout};
+use std::io::{stderr, stdin, stdout, Read};
 
+use anyhow::Context;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
 use tumpa_cli::gpg;
@@ -45,13 +46,34 @@ fn main() {
                 keystore_path.as_ref(),
             ),
         },
-        Ok(Mode::Verify { signature_file }) => gpg::verify::verify(
-            stdin(),
-            stdout(),
-            stderr(),
-            &signature_file,
-            keystore_path.as_ref(),
-        ),
+        Ok(Mode::Verify {
+            signature_file,
+            input,
+        }) => {
+            let verify = |data: &mut dyn Read| {
+                gpg::verify::verify(
+                    data,
+                    stdout(),
+                    stderr(),
+                    &signature_file,
+                    keystore_path.as_ref(),
+                )
+            };
+            let result = match input {
+                Some(path) => std::fs::File::open(&path)
+                    .with_context(|| format!("Failed to open signed data {}", path.display()))
+                    .and_then(|mut file| verify(&mut file)),
+                None => verify(&mut stdin()),
+            };
+            match result {
+                // NO_PUBKEY is already on the status stream. Preserve Git's
+                // quiet stderr while failing for callers that check only $?.
+                Err(e) if matches!(e.downcast_ref(), Some(libtumpa::Error::KeyNotFound(_))) => {
+                    std::process::exit(2)
+                }
+                other => other,
+            }
+        }
         Ok(Mode::Encrypt {
             recipients,
             output,
@@ -141,7 +163,7 @@ To use with pass (password-store):
   $ pass init <FINGERPRINT>
 
 Keys are stored in ~/.tumpa/keys.db (managed by the tumpa desktop app
-or `tcli --import`). Hardware OpenPGP cards are tried first, then
+or `tcli import`). Hardware OpenPGP cards are tried first, then
 software keys from the keystore."
     );
 }

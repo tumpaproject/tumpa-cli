@@ -26,6 +26,12 @@ and direct encryption/decryption.
 
 ## Installation
 
+### Debian packages
+
+The [Debian guide](debian.md) covers the system-wide `gpg` and `gpg2`
+replacement and the separate `tpass` package for `pass`. Read it before
+installing to check APT removals and transfer your keys.
+
 ### From crates.io
 
 ```
@@ -421,7 +427,9 @@ When git calls `tclig` for signing, it:
    (prompts for passphrase via pinentry)
 
 For verification, `tclig` looks up the signer's key in the keystore
-by fingerprint or key ID extracted from the signature.
+by fingerprint or key ID extracted from the signature. A valid signature
+from a key in that store gives Git `TRUST_FULLY`. Check key fingerprints
+before importing them; GnuPG's trust database is separate.
 
 ### bump-tag compatibility
 
@@ -440,8 +448,9 @@ manager. It calls `gpg` for all encryption and decryption. `tclig`
 
 ### Setup
 
-`pass` looks for `gpg2` (or `gpg`) in your `PATH`. The simplest
-approach is to create a symlink:
+`pass` looks for `gpg2` (or `gpg`) in your `PATH`. The `tumpa-cli`
+[Debian package](debian.md) already registers both commands. For a
+Cargo installation, create a symlink:
 
 ```
 mkdir -p ~/bin

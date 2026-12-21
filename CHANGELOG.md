@@ -6,6 +6,19 @@ commit history.
 
 ## [Unreleased]
 
+### Added
+
+- `just deb` builds `tumpa-cli` and `tpass` Debian packages. The first
+  registers `tclig` for `gpg` and `gpg2`; the second requires the matching
+  `tumpa-cli` version and registers `tpass` for `pass`. See the
+  [Debian guide](docs/debian.md) for compatibility and migration notes.
+
+### Fixed
+
+- `tclig --verify SIGNATURE FILE` now checks the named data file.
+  An unknown signer returns exit status 2 and still emits `NO_PUBKEY`.
+  Git's `--verify SIGNATURE -` continues to read stdin.
+
 ## [0.6.5] - 2026-12-14
 
 ### Added

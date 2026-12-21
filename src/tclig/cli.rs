@@ -43,8 +43,11 @@ pub struct Args {
     pub local_user: Option<String>,
 
     // --- Verification ---
-    /// Verify a detached signature.
-    #[clap(long, value_names = ["SIGNATURE_FILE"])]
+    /// Verify a detached signature against one input file or stdin (`-`).
+    #[clap(long, value_name = "SIGNATURE_FILE", conflicts_with_all = [
+        "sign", "detach_sign", "clearsign", "encrypt", "decrypt", "list_keys",
+        "list_secret_keys", "list_config", "completions",
+    ])]
     pub verify: Option<PathBuf>,
 
     // --- Encryption ---
@@ -187,6 +190,7 @@ pub enum Mode {
     },
     Verify {
         signature_file: PathBuf,
+        input: Option<PathBuf>,
     },
     Encrypt {
         recipients: Vec<String>,
@@ -346,8 +350,15 @@ impl TryFrom<Args> for Mode {
 
         // --verify
         if let Some(signature) = value.verify {
+            let input = match value.input_files.as_slice() {
+                [] => None,
+                [path] if path == "-" => None,
+                [path] => Some(PathBuf::from(path)),
+                _ => return Err("--verify accepts at most one signed data file".into()),
+            };
             return Ok(Mode::Verify {
                 signature_file: signature,
+                input,
             });
         }
 

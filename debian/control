@@ -1,0 +1,45 @@
+Source: tumpa-cli
+Section: utils
+Priority: optional
+Maintainer: Tumpa Project <mail@kushaldas.in>
+Build-Depends:
+ debhelper-compat (= 13),
+ cargo (>= 1.89) | rustup,
+ cmake,
+ libpcsclite-dev,
+ pkgconf,
+ rustc (>= 1.89) | rustup,
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+Homepage: https://github.com/tumpaproject/tumpa-cli
+
+Package: tumpa-cli
+Architecture: linux-any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: ca-certificates, pcscd, pinentry-curses | pinentry
+Suggests: tpass
+Provides: gpg, gpg2
+Conflicts: gpg, gpg2, gnupg2
+Replaces: gpg, gpg2, gnupg2
+Description: OpenPGP tools and SSH agent backed by the Tumpa keystore
+ tcli manages keys, smart cards and agents. The tclig compatibility
+ command provides gpg and gpg2 through Debian alternatives for Git
+ signing, encryption, decryption and key listing.
+ .
+ Installing this package replaces Debian's gpg and can remove packages
+ requiring a specific GnuPG version. Only a subset of GnuPG options is
+ supported. Import keys into Tumpa separately; the GnuPG keyring is
+ left untouched.
+
+Package: tpass
+Architecture: linux-any
+Depends: tumpa-cli (= ${binary:Version}), tree, ${shlibs:Depends}, ${misc:Depends}
+Recommends: git
+Suggests: qrencode, wl-clipboard, xclip
+Provides: pass
+Conflicts: pass
+Replaces: pass
+Description: password-store client using the Tumpa keystore
+ tpass reads and writes password-store entries directly using Tumpa.
+ It replaces Debian's pass command through Debian alternatives and
+ uses tumpa-cli for key management.

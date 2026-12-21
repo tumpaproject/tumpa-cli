@@ -1,0 +1,36 @@
+.TH TPASS 1 "December 2026" "Tumpa"
+.SH NAME
+tpass, pass \- manage a password store using Tumpa
+.SH SYNOPSIS
+.B tpass
+.RI [ command ]
+.RI [ arguments ...]
+.SH DESCRIPTION
+.B tpass
+uses the Tumpa keystore to encrypt and decrypt password-store entries.
+Debian alternatives can select it for
+.BR pass .
+First import the required keys with
+.BR tcli (1).
+Run
+.B tpass \-\-help
+for available commands.
+.SH EXAMPLES
+.nf
+tpass init FINGERPRINT
+tpass insert example/account
+tpass show example/account
+.fi
+.SH FILES
+.TP
+.I ~/.password-store/
+Default password store. Override with
+.BR PASSWORD_STORE_DIR .
+.TP
+.I ~/.tumpa/keys.db
+Default keystore. Override with
+.BR TUMPA_KEYSTORE .
+.SH SEE ALSO
+.BR tcli (1),
+.BR tclig (1),
+.BR update\-alternatives (1)
