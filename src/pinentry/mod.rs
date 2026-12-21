@@ -19,7 +19,8 @@
 
 pub mod assuan;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -31,6 +32,22 @@ use assuan::PromptOutcome;
 // Re-exports for callers that previously imported these from the
 // flat-file `pinentry.rs`. Avoids touching every call site.
 pub use assuan::{pinentry_candidates, resolve_pinentry};
+
+static AGENT_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// `tclig --homedir` selects a separate key database. The agent has just
+/// one user-wide cache, so opt out of all reads, prompts, puts and clears
+/// for the lifetime of that invocation, including on Windows.
+pub fn disable_agent() {
+    AGENT_DISABLED.store(true, Ordering::Relaxed);
+}
+
+fn agent_socket() -> Option<PathBuf> {
+    if AGENT_DISABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    agent::default_socket_path().ok()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CacheSlot {
@@ -229,7 +246,7 @@ pub fn clear_all_cached_secrets(fingerprint: &str) {
 /// The read timeout here is short (2s) since we never block on user
 /// input on this path — that's the job of [`try_agent_get_or_prompt`].
 fn try_agent_get(cache_key: &str) -> Option<Zeroizing<String>> {
-    let socket_path = agent::default_socket_path().ok()?;
+    let socket_path = agent_socket()?;
     let request = format!("GET_PASSPHRASE {cache_key}\n");
     let response = agent::request(&socket_path, &request, Duration::from_secs(2)).ok()?;
 
@@ -241,7 +258,7 @@ fn try_agent_get(cache_key: &str) -> Option<Zeroizing<String>> {
 
 /// Try `GET_OR_PROMPT` against the agent.
 fn try_agent_get_or_prompt(cache_key: &str, description: &str, prompt: &str) -> AgentPromptOutcome {
-    let Ok(path) = agent::default_socket_path() else {
+    let Some(path) = agent_socket() else {
         return AgentPromptOutcome::NoAgent;
     };
     let b64_desc = agent::protocol::encode_utf8(description);
@@ -270,9 +287,8 @@ fn try_agent_get_or_prompt(cache_key: &str, description: &str, prompt: &str) -> 
 /// Try to store a passphrase in the agent cache.
 /// Silently does nothing if agent is not running.
 fn try_agent_put(fingerprint: &str, passphrase: &Zeroizing<String>) {
-    let socket_path = match agent::default_socket_path() {
-        Ok(p) => p,
-        Err(_) => return,
+    let Some(socket_path) = agent_socket() else {
+        return;
     };
 
     try_agent_put_at_path(&socket_path, fingerprint, passphrase);
@@ -290,9 +306,8 @@ fn try_agent_put_at_path(socket_path: &Path, fingerprint: &str, passphrase: &Zer
 /// Try to drop a cached passphrase from the agent.
 /// Silently does nothing if agent is not running.
 fn try_agent_clear(fingerprint: &str) {
-    let socket_path = match agent::default_socket_path() {
-        Ok(p) => p,
-        Err(_) => return,
+    let Some(socket_path) = agent_socket() else {
+        return;
     };
 
     try_agent_clear_at_path(&socket_path, fingerprint);

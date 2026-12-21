@@ -1,8 +1,11 @@
 use std::convert::TryFrom;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::Parser;
 use clap_complete::Shell;
+
+use crate::streams::PassphraseArgs;
 
 /// tclig — a GPG drop-in for git, pass, and anything else that
 /// expects a `gpg.program` binary. Backed by the tumpa keystore.
@@ -10,7 +13,7 @@ use clap_complete::Shell;
 /// Most users never invoke `tclig` directly; they point
 /// `git config gpg.program tclig` or symlink `gpg2` to `tclig`.
 /// For human-facing key management see `tcli` instead.
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[clap(name = "tclig", version)]
 pub struct Args {
     // --- Signing ---
@@ -55,18 +58,29 @@ pub struct Args {
     #[clap(short = 'e', long)]
     pub encrypt: bool,
 
+    /// Encrypt with a passphrase. Defaults to FILE.gpg (FILE.asc with -a).
+    #[clap(short = 'c', long)]
+    pub symmetric: bool,
+
+    #[clap(flatten)]
+    pub passphrase: PassphraseArgs,
+
+    /// Use a supplied passphrase for symmetric encryption or decryption.
+    #[clap(long, value_parser = ["loopback"])]
+    pub pinentry_mode: Option<String>,
+
     /// Recipient key ID or fingerprint (may be repeated).
     #[clap(short = 'r', long = "recipient")]
     pub recipients: Vec<String>,
 
     // --- Decryption ---
-    /// Decrypt mode.
+    /// Decrypt a public-key or passphrase-encrypted message to stdout or -o FILE.
     #[clap(short = 'd', long)]
     pub decrypt: bool,
 
     /// With --decrypt: also verify any inner OpenPGP signature on the
     /// payload and emit `[GNUPG:] GOODSIG / BADSIG / NO_PUBKEY` status
-    /// lines on stderr. Card-first dispatch: a card whose decryption
+    /// lines on stderr or --status-fd. Card-first dispatch: a card whose decryption
     /// slot matches is used before falling back to the software key.
     #[clap(long)]
     pub verify_decrypt: bool,
@@ -76,17 +90,37 @@ pub struct Args {
     #[clap(long, short = 'a')]
     pub armor: bool,
 
-    /// Output file (`-` and an omitted value write to stdout).
+    /// Output file (`-` writes to stdout).
     #[clap(short = 'o', long = "output")]
     pub output: Option<PathBuf>,
 
-    // --- Key listing ---
-    /// List keys in the tumpa keystore (GPG colon format).
+    // --- OpenPGP keys and armor ---
+    /// Import public or secret keys from files or stdin.
     #[clap(long)]
+    pub import: bool,
+
+    /// Export matching public keys (all if none specified). Use -a for armor.
+    #[clap(long)]
+    pub export: bool,
+
+    /// Decode ASCII armor. Defaults to FILE.gpg for a named input.
+    #[clap(long, visible_alias = "dearmour")]
+    pub dearmor: bool,
+
+    /// Print key fingerprints. Repeat to include subkey fingerprints.
+    #[clap(long, visible_alias = "with-fingerprint", action = clap::ArgAction::Count)]
+    pub fingerprint: u8,
+
+    /// Include fingerprints for subkeys in human-readable key listings.
+    #[clap(long)]
+    pub with_subkey_fingerprint: bool,
+
+    /// List keys in the tumpa keystore (GPG colon format).
+    #[clap(long, short = 'k')]
     pub list_keys: bool,
 
     /// List secret keys in the tumpa keystore (GPG colon format).
-    #[clap(long)]
+    #[clap(long, short = 'K')]
     pub list_secret_keys: bool,
 
     /// Output in colon-delimited format (for --list-keys / --list-secret-keys).
@@ -98,13 +132,33 @@ pub struct Args {
     pub list_only: bool,
 
     // --- Positional ---
-    /// Positional arguments: input files, or "-" for stdin in verify mode.
-    pub input_files: Vec<String>,
+    /// Input files (`-` for stdin), or key selectors for listing or export.
+    pub input_files: Vec<OsString>,
 
     // --- Keystore ---
-    /// Path to tumpa keystore database. Defaults to ~/.tumpa/keys.db.
-    #[clap(long, env = "TUMPA_KEYSTORE")]
+    /// Path to tumpa keystore database. Defaults to $TUMPA_KEYSTORE or ~/.tumpa/keys.db.
+    #[clap(long)]
     pub keystore: Option<PathBuf>,
+
+    /// Use DIR/keys.db and bypass the default agent. Overrides TUMPA_KEYSTORE and TUMPA_DIR.
+    #[clap(long, value_name = "DIR", conflicts_with = "keystore")]
+    pub homedir: Option<PathBuf>,
+
+    /// Replace an output file for --dearmor, --export or symmetric encryption/decryption.
+    #[clap(long)]
+    pub yes: bool,
+
+    /// Suppress informational key import and export messages.
+    #[clap(long, short = 'q')]
+    pub quiet: bool,
+
+    /// Disable interactive passphrase prompts for symmetric messages.
+    #[clap(long)]
+    pub batch: bool,
+
+    /// Write key management and encryption/decryption status records to FD.
+    #[clap(long, value_name = "FD")]
+    pub status_fd: Option<i32>,
 
     // --- Shell completions ---
     /// Generate shell completions and print to stdout.
@@ -115,18 +169,9 @@ pub struct Args {
     #[clap(long, hide = true)]
     pub keyid_format: Option<String>,
 
-    #[clap(long, hide = true)]
-    pub status_fd: Option<String>,
-
     /// Default signing key (used by pass for --detach-sign).
     #[clap(long, hide = true)]
     pub default_key: Option<String>,
-
-    #[clap(long, short = 'q', hide = true)]
-    pub quiet: bool,
-
-    #[clap(long, hide = true)]
-    pub yes: bool,
 
     #[clap(long, hide = true)]
     pub compress_algo: Option<String>,
@@ -139,9 +184,6 @@ pub struct Args {
 
     #[clap(long, hide = true)]
     pub trusted_key: Option<String>,
-
-    #[clap(long, hide = true)]
-    pub batch: bool,
 
     #[clap(long, hide = true)]
     pub use_agent: bool,
@@ -209,14 +251,35 @@ pub enum Mode {
         input: PathBuf,
         output: Option<PathBuf>,
         verify: bool,
+        passphrase: PassphraseArgs,
     },
     DecryptListOnly {
         input: PathBuf,
     },
-    ListKeysColon {
-        key_ids: Vec<String>,
+    Symmetric {
+        input: PathBuf,
+        output: Option<PathBuf>,
+        armor: bool,
+        passphrase: PassphraseArgs,
     },
-    ListSecretKeysColon,
+    Import {
+        paths: Vec<PathBuf>,
+    },
+    Export {
+        key_ids: Vec<String>,
+        output: PathBuf,
+        armor: bool,
+    },
+    Dearmor {
+        input: PathBuf,
+        output: Option<PathBuf>,
+    },
+    ListKeys {
+        key_ids: Vec<String>,
+        secret: bool,
+        fingerprints: u8,
+        with_colons: bool,
+    },
     ListConfig,
     Completions {
         shell: Shell,
@@ -224,10 +287,125 @@ pub enum Mode {
     None,
 }
 
+/// Positional arguments are native paths except for key queries. A lossy
+/// conversion here could silently select a different file or identity.
+fn selectors(args: Vec<OsString>) -> Result<Vec<String>, String> {
+    args.into_iter()
+        .map(|s| {
+            s.into_string()
+                .map_err(|_| "Invalid UTF-8 in key selector".into())
+        })
+        .collect()
+}
+
 impl TryFrom<Args> for Mode {
     type Error = String;
 
     fn try_from(value: Args) -> Result<Self, Self::Error> {
+        let listing = value.list_keys
+            || value.list_secret_keys
+            || value.fingerprint > 0
+            || value.with_subkey_fingerprint;
+        // Signing + public-key encryption is a supported combination.
+        // Never silently discard another action (especially a signature
+        // or a recipient) when selecting a new command.
+        let commands = [
+            value.completions.is_some(),
+            value.list_config,
+            listing,
+            value.import,
+            value.export,
+            value.dearmor,
+            value.symmetric,
+            value.decrypt,
+            value.verify.is_some(),
+            value.encrypt || value.sign || value.detach_sign || value.clearsign,
+        ];
+        if commands.into_iter().filter(|v| *v).count() > 1
+            || (value.list_keys && value.list_secret_keys)
+        {
+            return Err("conflicting commands".into());
+        }
+        if value.verify_decrypt && !value.decrypt {
+            return Err("--verify-decrypt requires --decrypt; \
+                 use --verify for detached-signature verification"
+                .into());
+        }
+        if value.list_only && !value.decrypt {
+            return Err("--list-only requires --decrypt".into());
+        }
+        if value.list_only && value.verify_decrypt {
+            return Err("--list-only cannot verify a signature without decryption".into());
+        }
+        if (value.passphrase.is_set() || value.pinentry_mode.is_some())
+            && !(value.symmetric || value.decrypt && !value.list_only)
+        {
+            return Err("passphrase options require --symmetric or --decrypt".into());
+        }
+        if value.symmetric
+            && (!value.recipients.is_empty()
+                || value.local_user.is_some()
+                || value.digest_algo.is_some())
+        {
+            return Err("--symmetric does not support recipients or signing".into());
+        }
+        if value.symmetric || value.dearmor || value.decrypt {
+            if value.input_files.len() > 1 {
+                return Err("expected at most one input file".into());
+            }
+            let input = value
+                .input_files
+                .into_iter()
+                .next()
+                .map_or_else(|| PathBuf::from("-"), PathBuf::from);
+            return Ok(if value.symmetric {
+                Mode::Symmetric {
+                    input,
+                    output: value.output,
+                    armor: value.armor,
+                    passphrase: value.passphrase,
+                }
+            } else if value.dearmor {
+                Mode::Dearmor {
+                    input,
+                    output: value.output,
+                }
+            } else if value.list_only {
+                Mode::DecryptListOnly { input }
+            } else {
+                Mode::Decrypt {
+                    input,
+                    output: value.output,
+                    verify: value.verify_decrypt,
+                    passphrase: value.passphrase,
+                }
+            });
+        }
+        if value.import {
+            return Ok(Mode::Import {
+                paths: value.input_files.into_iter().map(PathBuf::from).collect(),
+            });
+        }
+        if value.export {
+            return Ok(Mode::Export {
+                key_ids: selectors(value.input_files)?,
+                output: value.output.unwrap_or_else(|| PathBuf::from("-")),
+                armor: value.armor,
+            });
+        }
+        if listing {
+            return Ok(Mode::ListKeys {
+                key_ids: selectors(value.input_files)?,
+                secret: value.list_secret_keys,
+                fingerprints: if value.with_subkey_fingerprint {
+                    2
+                } else {
+                    value.fingerprint
+                },
+                with_colons: value.with_colons,
+            });
+        }
+
         // --- Shell completions ---
 
         if let Some(shell) = value.completions {
@@ -239,28 +417,6 @@ impl TryFrom<Args> for Mode {
         // --list-config (pass uses this to query GPG groups)
         if value.list_config {
             return Ok(Mode::ListConfig);
-        }
-
-        // --list-secret-keys --with-colons
-        if value.list_secret_keys {
-            return Ok(Mode::ListSecretKeysColon);
-        }
-
-        // --list-keys (always colon format in tclig)
-        if value.list_keys {
-            return Ok(Mode::ListKeysColon {
-                key_ids: value.input_files,
-            });
-        }
-
-        // --decrypt --list-only FILE (metadata inspection)
-        if value.decrypt && value.list_only {
-            let input = value
-                .input_files
-                .first()
-                .map(PathBuf::from)
-                .ok_or("--decrypt --list-only requires an input file")?;
-            return Ok(Mode::DecryptListOnly { input });
         }
 
         // --encrypt (optionally combined with --sign / -u for the
@@ -319,33 +475,6 @@ impl TryFrom<Args> for Mode {
                 armor: value.armor,
                 signer_id,
             });
-        }
-
-        // --decrypt / -d
-        if value.decrypt {
-            let input = value
-                .input_files
-                .first()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("-"));
-            return Ok(Mode::Decrypt {
-                input,
-                output: value.output,
-                verify: value.verify_decrypt,
-            });
-        }
-
-        // --verify-decrypt without --decrypt is a usage error: the
-        // flag is a *modifier* on the decrypt path that asks for the
-        // inner signature to be verified at the same time. Without
-        // --decrypt we'd otherwise fall through to Mode::None (help),
-        // which silently swallows the user's request. Implicitly
-        // turning on --decrypt would risk confusion with --verify
-        // (the detached path), so we reject loudly instead.
-        if value.verify_decrypt {
-            return Err("--verify-decrypt requires --decrypt; \
-                 use --verify for detached-signature verification"
-                .into());
         }
 
         // --verify

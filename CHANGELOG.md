@@ -12,12 +12,30 @@ commit history.
   registers `tclig` for `gpg` and `gpg2`; the second requires the matching
   `tumpa-cli` version and registers `tpass` for `pass`. See the
   [Debian guide](docs/debian.md) for compatibility and migration notes.
+- `tclig` accepts `--import`, `--export`, `--fingerprint`, `--dearmor`,
+  `--homedir`, and `--symmetric` (`-c`). `--decrypt` recognizes
+  passphrase-encrypted messages. Colon listings include primary and
+  subkey `fpr` records.
+- `--homedir DIR` uses a separate Tumpa database at `DIR/keys.db`
+  and bypasses the default agent cache.
 
 ### Fixed
 
 - `tclig --verify SIGNATURE FILE` now checks the named data file.
   An unknown signer returns exit status 2 and still emits `NO_PUBKEY`.
   Git's `--verify SIGNATURE -` continues to read stdin.
+- **Security:** `tcli export --binary` could include secret primary
+  and subkey packets when a secret key was stored. Both binary and
+  armored exports now contain only public material. Treat previously
+  shared binary exports of secret keys as potential key disclosures.
+- `tcli import` exits unsuccessfully if an input fails, while retaining
+  keys imported successfully from other inputs. Both import commands
+  check identity and subkey bindings before updating the database.
+- `tcli export` accepts v6 primary and subkey fingerprints.
+- Colon key listings report key sizes and algorithm IDs and escape
+  delimiters in user IDs.
+- On Unix, pinentry passphrases retain trailing spaces and decode
+  Assuan escapes, including `%25` for a literal percent sign.
 
 ## [0.6.5] - 2026-12-14
 

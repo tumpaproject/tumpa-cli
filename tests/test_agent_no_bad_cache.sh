@@ -34,7 +34,6 @@ if [[ -z "${TUMPA_PASSPHRASE:-}" ]]; then
     exit 1
 fi
 
-CORRECT_PASS="$TUMPA_PASSPHRASE"
 WRONG_PASS="definitely-not-the-passphrase-${RANDOM}-${RANDOM}"
 
 # --- Pick a signing key ---
@@ -61,18 +60,35 @@ export HOME="$TEST_HOME"
 export TUMPA_KEYSTORE="$ORIG_KEYSTORE"
 
 AGENT_PID=""
-DATA_FILE=$(mktemp)
+DATA_FILE="$TEST_HOME/message"
 echo "regression test for issue #19" > "$DATA_FILE"
 
+# Called by the EXIT trap, including after an explicit exit status.
+# shellcheck disable=SC2317
 cleanup() {
     if [[ -n "$AGENT_PID" ]] && kill -0 "$AGENT_PID" 2>/dev/null; then
         kill "$AGENT_PID" 2>/dev/null || true
         wait "$AGENT_PID" 2>/dev/null || true
     fi
-    rm -f "$DATA_FILE"
     rm -rf "$TEST_HOME"
 }
 trap cleanup EXIT
+
+# A cache miss in step 3 must fail the test without prompting a user.
+# Both the agent and the client honor PINENTRY_PROGRAM.
+export PINENTRY_PROGRAM="$TEST_HOME/cancel-pinentry"
+cat > "$PINENTRY_PROGRAM" <<'EOF'
+#!/bin/sh
+echo OK
+while IFS= read -r command; do
+    case "$command" in
+        GETPIN) echo 'ERR 83886179 Operation cancelled'; exit 0 ;;
+        BYE) exit 0 ;;
+        *) echo OK ;;
+    esac
+done
+EOF
+chmod 700 "$PINENTRY_PROGRAM"
 
 # --- Start the agent in our hermetic HOME ---
 
@@ -98,34 +114,20 @@ fi
 PASS_COUNT=0
 FAIL_COUNT=0
 
-assert_pass() {
-    local name="$1"; shift
+check_sign() {
+    local expected="$1" name="$2" result
     echo -n "  $name ... "
-    if "$@"; then
+    if "$TCLIG" -bsau "$KEY_FP" < "$DATA_FILE" > /dev/null 2>&1; then
+        result=success
+    else
+        result=failure
+    fi
+    if [[ "$result" == "$expected" ]]; then
         echo "OK"; PASS_COUNT=$((PASS_COUNT + 1))
     else
-        echo "FAIL"; FAIL_COUNT=$((FAIL_COUNT + 1))
+        echo "FAIL (expected $expected)"; FAIL_COUNT=$((FAIL_COUNT + 1))
     fi
 }
-assert_fail() {
-    local name="$1"; shift
-    echo -n "  $name ... "
-    if ! "$@"; then
-        echo "OK"; PASS_COUNT=$((PASS_COUNT + 1))
-    else
-        echo "FAIL (expected non-zero exit)"; FAIL_COUNT=$((FAIL_COUNT + 1))
-    fi
-}
-
-sign_with() {
-    local pass_env=("$@")
-    "${pass_env[@]}" "$TCLIG" -bsau "$KEY_FP" \
-        < "$DATA_FILE" > /dev/null 2>&1
-}
-
-run_sign_wrong()   { sign_with env "TUMPA_PASSPHRASE=$WRONG_PASS";   }
-run_sign_correct() { sign_with env "TUMPA_PASSPHRASE=$CORRECT_PASS"; }
-run_sign_no_env()  { sign_with env -u TUMPA_PASSPHRASE;              }
 
 # --- Tests ---
 
@@ -134,17 +136,18 @@ echo "=== Issue #19: agent must not cache wrong passphrase ==="
 echo ""
 
 # 1. A wrong passphrase must fail signing.
-assert_fail "[1] sign with wrong passphrase fails" run_sign_wrong
+TUMPA_PASSPHRASE="$WRONG_PASS" check_sign failure "[1] sign with wrong passphrase fails"
 
 # 2. Immediately after, the correct passphrase must succeed.
 #    Pre-fix, step 1 cached the wrong value under the fingerprint and
 #    get_passphrase preferred cache over env → this would also fail.
-assert_pass "[2] sign with correct passphrase succeeds" run_sign_correct
+check_sign success "[2] sign with correct passphrase succeeds"
 
 # 3. With TUMPA_PASSPHRASE unset, signing must still succeed because
 #    the correct value from step 2 is now cached. Guards against an
 #    over-zealous fix that also disables caching of good values.
-assert_pass "[3] re-sign uses cached good passphrase" run_sign_no_env
+unset TUMPA_PASSPHRASE
+check_sign success "[3] re-sign uses cached good passphrase"
 
 # --- Summary ---
 

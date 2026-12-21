@@ -5,7 +5,7 @@
 //! prompts, the card-first dispatch glue, and the `gpg --decrypt
 //! --list-only` shape that `pass` greps for.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -16,8 +16,9 @@ use libtumpa::{Passphrase, Pin};
 use zeroize::Zeroizing;
 
 use crate::card_touch::{self, Op as TouchOp};
-use crate::gpg::primary_uid;
+use crate::gpg::io::{read_input, write_output};
 use crate::gpg::sign::{verify_card_pin, verify_software_passphrase, CardPinError};
+use crate::gpg::{primary_uid, symmetric};
 use crate::pinentry;
 use crate::store;
 
@@ -35,17 +36,25 @@ fn rejected_card_pin(e: &anyhow::Error) -> bool {
     )
 }
 
-/// Read ciphertext from a file, or from stdin if `input` is `-`.
-fn read_ciphertext(input: &Path) -> Result<Vec<u8>> {
-    if input.as_os_str() == "-" {
-        let mut buf = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut buf)
-            .context("Failed to read encrypted data from stdin")?;
-        Ok(buf)
-    } else {
-        std::fs::read(input).with_context(|| format!("Failed to read encrypted file {:?}", input))
+enum Recipients<'a> {
+    Keys(Vec<String>),
+    Passphrase(Box<symmetric::Envelope<'a>>),
+}
+
+/// Both --list-only and actual decryption must identify the same message
+/// type, without consulting the keystore or requesting a password.
+fn inspect(ciphertext: &[u8], mut status: impl Write) -> Result<Recipients<'_>> {
+    let result = match ltd::recipients_of(ciphertext) {
+        Ok(ids) if !ids.is_empty() => Ok(Recipients::Keys(ids)),
+        Ok(_) => symmetric::inspect(ciphertext)
+            .map(Box::new)
+            .map(Recipients::Passphrase),
+        Err(_) => Err(anyhow::anyhow!("Failed to inspect encrypted message")),
+    };
+    if result.is_err() {
+        writeln!(status, "[GNUPG:] NODATA 1")?;
     }
+    result
 }
 
 /// Write decrypted plaintext to `output`, or to stdout when `output` is
@@ -55,27 +64,12 @@ fn read_ciphertext(input: &Path) -> Result<Vec<u8>> {
 /// `tclig -d -o -` (and `tcli decrypt -o -`) stream to stdout instead of
 /// creating a file literally named `-`. File output is tightened to
 /// `0600` on Unix.
-fn write_plaintext(output: Option<&PathBuf>, plaintext: &[u8]) -> Result<()> {
-    match output {
-        Some(path) if path.as_os_str() != "-" => {
-            std::fs::write(path, plaintext)
-                .context(format!("Failed to write output file {:?}", path))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = std::fs::Permissions::from_mode(0o600);
-                std::fs::set_permissions(path, perms).with_context(|| {
-                    format!("Failed to set permissions on output file {:?}", path)
-                })?;
-            }
-        }
-        _ => {
-            std::io::stdout()
-                .write_all(plaintext)
-                .context("Failed to write to stdout")?;
-        }
-    }
-    Ok(())
+fn write_plaintext(output: Option<&PathBuf>, plaintext: &[u8], overwrite: bool) -> Result<()> {
+    let path = output.map_or(Path::new("-"), PathBuf::as_path);
+    write_output(path, overwrite, |out| {
+        out.write_all(plaintext)?;
+        Ok(())
+    })
 }
 
 /// Decrypt a file.
@@ -88,34 +82,92 @@ pub fn decrypt(
     output: Option<&PathBuf>,
     keystore_path: Option<&PathBuf>,
 ) -> Result<()> {
-    let keystore = store::open_keystore(keystore_path)?;
-    let ciphertext = read_ciphertext(input)?;
+    decrypt_with_options(
+        input,
+        output,
+        keystore_path,
+        false,
+        symmetric::Options::default(),
+        std::io::sink(),
+    )
+}
 
-    let key_ids = ltd::recipients_of(&ciphertext)
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .context("Failed to inspect encrypted message")?;
+/// Inspect the message before opening a database. Only public-key recipients
+/// and verification of an inner signature require a keystore.
+pub fn decrypt_with_options(
+    input: &Path,
+    output: Option<&PathBuf>,
+    keystore_path: Option<&PathBuf>,
+    verify: bool,
+    options: symmetric::Options,
+    mut status_out: impl Write,
+) -> Result<()> {
+    let ciphertext = read_input(input)?;
+    let recipients = inspect(&ciphertext, &mut status_out)?;
+    let symmetric = matches!(recipients, Recipients::Passphrase(_));
+    let decrypted = match recipients {
+        Recipients::Passphrase(envelope) => {
+            symmetric::decrypt(*envelope, &options, verify, keystore_path, &mut status_out)
+        }
+        Recipients::Keys(key_ids) => {
+            anyhow::ensure!(
+                options.passphrase.is_none(),
+                "Explicit passphrase options require a symmetric message"
+            );
+            let keystore = store::open_keystore(keystore_path)?;
+            if verify {
+                decrypt_verify_for_keys(&ciphertext, &keystore, &key_ids)
+            } else {
+                decrypt_for_keys(&ciphertext, &keystore, &key_ids).map(|plaintext| {
+                    ltd::DecryptVerifyResult {
+                        plaintext,
+                        outcome: DecryptVerifyOutcome::Unsigned,
+                    }
+                })
+            }
+        }
+    };
 
-    if key_ids.is_empty() {
-        anyhow::bail!("Cannot determine recipient key IDs from encrypted message");
+    let result = decrypted.and_then(|result| {
+        // Keep existing public-key overwrite behavior.
+        write_plaintext(output, &result.plaintext, !symmetric || options.overwrite)?;
+        writeln!(status_out, "[GNUPG:] DECRYPTION_OKAY")?;
+        if verify {
+            emit_signature_status(&mut status_out, &result.outcome)?;
+        }
+        if symmetric {
+            writeln!(status_out, "[GNUPG:] GOODMDC")?;
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        writeln!(status_out, "[GNUPG:] DECRYPTION_FAILED")?;
     }
+    if symmetric {
+        writeln!(status_out, "[GNUPG:] END_DECRYPTION")?;
+    }
+    result
+}
+
+fn decrypt_for_keys(
+    ciphertext: &[u8],
+    keystore: &wecanencrypt::KeyStore,
+    key_ids: &[String],
+) -> Result<Zeroizing<Vec<u8>>> {
     log::debug!("Message encrypted for key IDs: {:?}", key_ids);
 
     // Try card first, then software (matches signing priority)
-    let plaintext = match try_decrypt_on_card(&ciphertext, &keystore) {
-        Ok(pt) => pt,
-        Err(card_err) if rejected_card_pin(&card_err) => return Err(card_err),
+    match try_decrypt_on_card(ciphertext, keystore) {
+        Ok(pt) => Ok(pt),
+        Err(card_err) if rejected_card_pin(&card_err) => Err(card_err),
         Err(card_err) => {
             log::info!(
                 "Card decryption not available ({}), trying software key",
                 card_err
             );
-            decrypt_with_software(&ciphertext, &keystore, &key_ids, &card_err)?
+            decrypt_with_software(ciphertext, keystore, key_ids, &card_err)
         }
-    };
-
-    write_plaintext(output, plaintext.as_slice())?;
-
-    Ok(())
+    }
 }
 
 /// Try to decrypt using a connected OpenPGP card via libtumpa, prompting
@@ -229,39 +281,34 @@ pub fn decrypt_and_verify(
     input: &Path,
     output: Option<&PathBuf>,
     keystore_path: Option<&PathBuf>,
-    mut status_out: impl Write,
+    status_out: impl Write,
 ) -> Result<()> {
-    let keystore = store::open_keystore(keystore_path)?;
-    let ciphertext = read_ciphertext(input)?;
+    decrypt_with_options(
+        input,
+        output,
+        keystore_path,
+        true,
+        symmetric::Options::default(),
+        status_out,
+    )
+}
 
-    let key_ids = ltd::recipients_of(&ciphertext)
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .context("Failed to inspect encrypted message")?;
-    if key_ids.is_empty() {
-        anyhow::bail!("Cannot determine recipient key IDs from encrypted message");
-    }
-
-    let result = match try_decrypt_and_verify_on_card(&ciphertext, &keystore) {
-        Ok(r) => r,
-        Err(card_err) if rejected_card_pin(&card_err) => return Err(card_err),
+fn decrypt_verify_for_keys(
+    ciphertext: &[u8],
+    keystore: &wecanencrypt::KeyStore,
+    key_ids: &[String],
+) -> Result<ltd::DecryptVerifyResult> {
+    match try_decrypt_and_verify_on_card(ciphertext, keystore) {
+        Ok(r) => Ok(r),
+        Err(card_err) if rejected_card_pin(&card_err) => Err(card_err),
         Err(card_err) => {
             log::info!(
                 "Card decrypt+verify not available ({}), trying software key",
                 card_err
             );
-            decrypt_and_verify_with_software(&ciphertext, &keystore, &key_ids, &card_err)?
+            decrypt_and_verify_with_software(ciphertext, keystore, key_ids, &card_err)
         }
-    };
-
-    // Write plaintext first, then status lines — that way a downstream
-    // pipe consumer that closes early on signature status doesn't lose
-    // data. (PGP/MIME callers buffer both anyway.)
-    write_plaintext(output, result.plaintext.as_slice())?;
-
-    writeln!(status_out, "[GNUPG:] DECRYPTION_OKAY")?;
-    emit_signature_status(&mut status_out, &result.outcome)?;
-
-    Ok(())
+    }
 }
 
 /// Try to decrypt + verify on a connected card. Mirrors `try_decrypt_on_card`
@@ -367,14 +414,14 @@ fn sanitize_key_id(s: &str) -> String {
         .collect()
 }
 
-/// Reduce a hex string to the trailing 16 chars (GnuPG long key ID).
-/// Shorter inputs are returned unchanged. Caller must have already
-/// run `sanitize_key_id` so this is hex-only.
-fn key_id_suffix(hex: &str) -> String {
-    if hex.len() > 16 {
-        hex[hex.len() - 16..].to_string()
-    } else {
-        hex.to_string()
+/// A v4 key ID is the last eight octets of its fingerprint; a v6 key ID
+/// is the first eight. Callers pass only sanitized ASCII hex.
+fn long_key_id(hex: &str) -> &str {
+    match hex.len() {
+        64 => &hex[..16],
+        40 => &hex[24..],
+        16 => hex,
+        _ => "",
     }
 }
 
@@ -400,7 +447,8 @@ fn emit_signature_status(
             // GnuPG emits GOODSIG / BADSIG with a 16-char key ID
             // (matches `gpg::verify` and what git's gpg-interface
             // parser expects).
-            let key_id = key_id_suffix(&sanitize_key_id(verifier_fingerprint));
+            let fp = sanitize_key_id(verifier_fingerprint);
+            let key_id = long_key_id(&fp);
             writeln!(status_out, "[GNUPG:] GOODSIG {key_id} {uid}")?;
         }
         DecryptVerifyOutcome::Bad { key_info } => {
@@ -410,15 +458,15 @@ fn emit_signature_status(
                 .find(|u| !u.revoked)
                 .map(|u| sanitize_uid_for_status(&u.value))
                 .unwrap_or_else(|| sanitize_key_id(&key_info.fingerprint));
-            let key_id = key_id_suffix(&sanitize_key_id(&key_info.fingerprint));
+            let fp = sanitize_key_id(&key_info.fingerprint);
+            let key_id = long_key_id(&fp);
             writeln!(status_out, "[GNUPG:] BADSIG {key_id} {uid}")?;
         }
         DecryptVerifyOutcome::UnknownKey { issuer_ids } => {
             // GnuPG emits NO_PUBKEY with a 16-char key ID. Pick the
-            // shortest issuer-id form available (16-char preferred,
-            // else suffix of a 40-char fingerprint). Sanitize first
-            // so length checks see the post-strip value.
-            let key_id = issuer_ids
+            // explicit ID if available, otherwise derive it from a
+            // fingerprint. Sanitize before checking lengths.
+            let issuer = issuer_ids
                 .iter()
                 .map(|id| sanitize_key_id(id))
                 .find(|id| id.len() == 16)
@@ -426,10 +474,10 @@ fn emit_signature_status(
                     issuer_ids
                         .iter()
                         .map(|id| sanitize_key_id(id))
-                        .find(|id| id.len() == 40)
-                        .map(|fp| fp[24..].to_string())
+                        .find(|id| matches!(id.len(), 40 | 64))
                 })
                 .unwrap_or_default();
+            let key_id = long_key_id(&issuer);
             writeln!(status_out, "[GNUPG:] NO_PUBKEY {key_id}")?;
         }
     }
@@ -441,17 +489,22 @@ fn emit_signature_status(
 /// Produces output similar to `gpg --decrypt --list-only --keyid-format long`.
 /// Used by `pass` to detect whether reencryption is needed.
 pub fn decrypt_list_only(input: &Path, _keystore_path: Option<&PathBuf>) -> Result<()> {
-    let ciphertext = read_ciphertext(input)?;
-    let key_ids = ltd::recipients_of(&ciphertext)
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .context("Failed to inspect encrypted message")?;
+    list_recipients(input, std::io::sink())
+}
 
-    for kid in &key_ids {
-        // pass parses: gpg: public key is ([A-F0-9]+)
-        // (password-store.sh line 132, sed pattern)
-        eprintln!("gpg: public key is {}", kid.to_uppercase());
+pub fn list_recipients(input: &Path, mut status: impl Write) -> Result<()> {
+    let ciphertext = read_input(input)?;
+    match inspect(&ciphertext, &mut status)? {
+        Recipients::Passphrase(_) => eprintln!("gpg: encrypted with a passphrase"),
+        Recipients::Keys(ids) => {
+            for kid in ids {
+                // pass parses: gpg: public key is ([A-F0-9]+)
+                eprintln!("gpg: public key is {}", kid.to_uppercase());
+            }
+        }
     }
-
+    writeln!(status, "[GNUPG:] BEGIN_DECRYPTION")?;
+    writeln!(status, "[GNUPG:] END_DECRYPTION")?;
     Ok(())
 }
 
@@ -600,6 +653,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unknown_uses_v6_fingerprint_prefix() {
+        let outcome = DecryptVerifyOutcome::UnknownKey {
+            issuer_ids: vec![format!("0123456789abcdef{}", "55".repeat(24))],
+        };
+        let mut buf = Vec::new();
+        emit_signature_status(&mut buf, &outcome).unwrap();
+        assert_eq!(buf, b"[GNUPG:] NO_PUBKEY 0123456789ABCDEF\n");
+    }
+
     /// UID with embedded newline / control characters must not break
     /// the line-based status protocol — sanitize_uid_for_status strips
     /// them. Regression guard for the `[GNUPG:] VALIDSIG` injection
@@ -648,7 +711,7 @@ mod tests {
     fn write_plaintext_real_path_writes_file() {
         let dir = tempfile::TempDir::new().unwrap();
         let out = dir.path().join("plain.txt");
-        write_plaintext(Some(&out), b"hello").unwrap();
+        write_plaintext(Some(&out), b"hello", false).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"hello");
         #[cfg(unix)]
         {
@@ -668,7 +731,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let prev = std::env::current_dir().unwrap();
         std::env::set_current_dir(dir.path()).unwrap();
-        let res = write_plaintext(Some(&PathBuf::from("-")), b"hello");
+        let res = write_plaintext(Some(&PathBuf::from("-")), b"hello", false);
         std::env::set_current_dir(&prev).unwrap();
         res.unwrap();
         assert!(

@@ -1,0 +1,253 @@
+//! Passphrase-only OpenPGP messages. These have a symmetric-key encrypted
+//! session key (SKESK) and do not require a key database or an agent.
+
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{ensure, Context, Result};
+use libtumpa::decrypt::{DecryptVerifyOutcome, DecryptVerifyResult};
+use libtumpa::verify::{verify_detached, VerifyOutcome};
+use pgp::composed::{DecryptionOptions, Edata, Esk, Message, MessageBuilder, TheRing};
+use pgp::crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm};
+use pgp::packet::{PacketTrait, ProtectedDataConfig, SymEncryptedProtectedDataConfig};
+use pgp::types::{Password, StringToKey};
+use rand_core::OsRng;
+use zeroize::Zeroizing;
+
+use super::io::{default_output, write_output};
+use crate::{cli::is_stdio, pinentry, store};
+
+#[derive(Default)]
+pub struct Options {
+    pub passphrase: Option<Zeroizing<Vec<u8>>>,
+    pub batch: bool,
+    pub overwrite: bool,
+}
+
+impl Options {
+    fn password(&self, encrypting: bool, mut status: impl Write) -> Result<Password> {
+        let value = if let Some(value) = &self.passphrase {
+            Password::from(value.as_slice())
+        } else if let Ok(value) = std::env::var("TUMPA_PASSPHRASE") {
+            Password::Static(Zeroizing::new(value.into_bytes()))
+        } else if self.batch {
+            writeln!(status, "[GNUPG:] MISSING_PASSPHRASE")?;
+            anyhow::bail!("No symmetric passphrase supplied in batch mode");
+        } else {
+            let description = if encrypting {
+                "Enter a passphrase to encrypt this message"
+            } else {
+                "Enter the passphrase to decrypt this message"
+            };
+            // No fingerprint: never look up or cache a message password.
+            let first = pinentry::get_passphrase(description, "Passphrase", None)?;
+            if encrypting {
+                let second = pinentry::get_passphrase(
+                    "Repeat the passphrase to confirm encryption",
+                    "Repeat passphrase",
+                    None,
+                )?;
+                ensure!(first == second, "Passphrases do not match");
+            }
+            Password::from(first.as_str())
+        };
+        if value.read().is_empty() {
+            writeln!(status, "[GNUPG:] MISSING_PASSPHRASE")?;
+            anyhow::bail!("Empty symmetric passphrase");
+        }
+        Ok(value)
+    }
+}
+
+fn need_passphrase(
+    mut status: impl Write,
+    cipher: SymmetricKeyAlgorithm,
+    s2k: &StringToKey,
+) -> Result<()> {
+    let hash = match s2k {
+        StringToKey::Simple { hash_alg }
+        | StringToKey::Salted { hash_alg, .. }
+        | StringToKey::IteratedAndSalted { hash_alg, .. } => u8::from(*hash_alg),
+        _ => 0,
+    };
+    writeln!(
+        status,
+        "[GNUPG:] NEED_PASSPHRASE_SYM {} {} {hash}",
+        u8::from(cipher),
+        s2k.id()
+    )?;
+    Ok(())
+}
+
+pub fn encrypt(
+    input: &Path,
+    output: Option<&Path>,
+    armor: bool,
+    options: Options,
+    mut status: impl Write,
+) -> Result<()> {
+    let reader: Box<dyn Read> = if is_stdio(input) {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(input).with_context(|| format!("Cannot open {input:?}"))?)
+    };
+    let default = default_output(input, if armor { ".asc" } else { ".gpg" });
+    // SEIPDv1 is the interoperable integrity-protected format for GnuPG 2.x.
+    // Use a fresh salt and the maximum encoded iterated S2K count.
+    write_output(output.unwrap_or(&default), options.overwrite, |out| {
+        let cipher = SymmetricKeyAlgorithm::AES256;
+        let s2k = StringToKey::new_iterated(OsRng, HashAlgorithm::Sha512, u8::MAX);
+        need_passphrase(&mut status, cipher, &s2k)?;
+        let password = options.password(true, &mut status)?;
+        // Keep the source path out of the OpenPGP literal data.
+        let mut builder = MessageBuilder::from_reader("", reader).seipd_v1(OsRng, cipher);
+        builder.encrypt_with_password(s2k, &password)?;
+        writeln!(status, "[GNUPG:] BEGIN_ENCRYPTION 2 {}", u8::from(cipher))?;
+        if armor {
+            builder.to_armored_writer(OsRng, Default::default(), out)?;
+        } else {
+            builder.to_writer(OsRng, out)?;
+        }
+        Ok(())
+    })?;
+    writeln!(status, "[GNUPG:] END_ENCRYPTION")?;
+    Ok(())
+}
+
+pub(super) struct Envelope<'a> {
+    message: Message<'a>,
+    cipher: SymmetricKeyAlgorithm,
+    s2k: StringToKey,
+    protection: ProtectedDataConfig,
+}
+
+/// Check the envelope before prompting. An empty recipient list can also
+/// mean a malformed or unencrypted message. Never opt into legacy SED.
+pub(super) fn inspect(ciphertext: &[u8]) -> Result<Envelope<'_>> {
+    let (message, _) =
+        Message::from_reader(ciphertext).map_err(|_| anyhow::anyhow!("Invalid OpenPGP message"))?;
+    let Message::Encrypted { esk, edata, .. } = &message else {
+        anyhow::bail!("Expected an encrypted OpenPGP message");
+    };
+    let (cipher, s2k) = esk
+        .iter()
+        .find_map(|e| match e {
+            Esk::SymKeyEncryptedSessionKey(k) => k.sym_algorithm().zip(k.s2k()),
+            _ => None,
+        })
+        .context("No supported symmetric session key or public-key recipient found")?;
+    let protection = match edata {
+        Edata::SymEncryptedProtectedData { reader } | Edata::GnupgAeadData { reader } => {
+            reader.config().clone()
+        }
+        Edata::SymEncryptedData { .. } => anyhow::bail!("Message lacks integrity protection"),
+    };
+    Ok(Envelope {
+        cipher,
+        s2k: s2k.clone(),
+        protection,
+        message,
+    })
+}
+
+pub(super) fn decrypt(
+    encrypted: Envelope<'_>,
+    options: &Options,
+    verify: bool,
+    keystore_path: Option<&PathBuf>,
+    mut status: impl Write,
+) -> Result<DecryptVerifyResult> {
+    need_passphrase(&mut status, encrypted.cipher, &encrypted.s2k)?;
+    let password = options.password(false, &mut status)?;
+    writeln!(status, "[GNUPG:] BEGIN_DECRYPTION")?;
+    let (mdc, cipher, aead) = match encrypted.protection {
+        ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V1) => (2, encrypted.cipher, 0),
+        ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V2 {
+            sym_alg, aead, ..
+        }) => (0, sym_alg, u8::from(aead)),
+        ProtectedDataConfig::GnupgAead(config) => (0, config.sym_alg, u8::from(config.aead)),
+    };
+    writeln!(
+        status,
+        "[GNUPG:] DECRYPTION_INFO {mdc} {} {aead}",
+        u8::from(cipher)
+    )?;
+    // Keep rPGP's default check-first integrity protection. Drain into a
+    // private buffer so even a late read error cannot publish plaintext.
+    // Also accept GnuPG 2.4's authenticated OCB format (--force-aead).
+    let ring = TheRing {
+        message_password: vec![&password],
+        decrypt_options: DecryptionOptions::new().enable_gnupg_aead(),
+        ..Default::default()
+    };
+    let mut decrypted = encrypted
+        .message
+        .decrypt_the_ring(ring, true)
+        .and_then(|(msg, _)| msg.decompress())
+        .map_err(|_| anyhow::anyhow!("Symmetric decryption failed"))?;
+    let header = decrypted
+        .literal_data_header()?
+        .context("Expected literal data")?;
+    let mode = u8::from(header.mode());
+    let created = header.created().as_secs();
+    // Filenames are untrusted metadata. Never use them as output paths
+    // or let them create another line on the status descriptor.
+    let mut filename = String::new();
+    for &byte in header.file_name() {
+        if byte.is_ascii_graphic() && byte != b'%' {
+            filename.push(char::from(byte));
+        } else {
+            use std::fmt::Write;
+            write!(filename, "%{byte:02X}")?;
+        }
+    }
+    let mut plaintext = Zeroizing::new(Vec::new());
+    decrypted
+        .read_to_end(&mut plaintext)
+        .map_err(|_| anyhow::anyhow!("Symmetric decryption failed"))?;
+    let outcome = if verify && decrypted.is_signed() {
+        verify_signature(&decrypted, &plaintext, keystore_path)?
+    } else {
+        DecryptVerifyOutcome::Unsigned
+    };
+    writeln!(status, "[GNUPG:] PLAINTEXT {mode:02X} {created} {filename}")?;
+    writeln!(status, "[GNUPG:] PLAINTEXT_LENGTH {}", plaintext.len())?;
+    Ok(DecryptVerifyResult { plaintext, outcome })
+}
+
+/// The inner signature covers the literal data. Reuse libtumpa's issuer
+/// resolution, signature verification and revocation checks.
+fn verify_signature(
+    message: &Message<'_>,
+    plaintext: &[u8],
+    keystore_path: Option<&PathBuf>,
+) -> Result<DecryptVerifyOutcome> {
+    let Message::Signed { reader, .. } = message else {
+        return Ok(DecryptVerifyOutcome::Unsigned);
+    };
+    ensure!(
+        reader.num_signatures()? == 1,
+        "Expected one inner signature"
+    );
+    let mut signature = Vec::new();
+    reader
+        .signature(0)?
+        .context("Missing inner signature")?
+        .to_writer_with_header(&mut signature)?;
+    let store = store::open_keystore(keystore_path)?;
+    let outcome =
+        verify_detached(&store, plaintext, &signature).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(match outcome {
+        VerifyOutcome::Good {
+            key_info,
+            verifier_fingerprint,
+        } => DecryptVerifyOutcome::Good {
+            key_info,
+            verifier_fingerprint,
+        },
+        VerifyOutcome::Bad { key_info } => DecryptVerifyOutcome::Bad { key_info },
+        VerifyOutcome::UnknownKey { key_id } => DecryptVerifyOutcome::UnknownKey {
+            issuer_ids: vec![key_id],
+        },
+    })
+}

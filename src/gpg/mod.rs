@@ -1,8 +1,14 @@
+pub mod armor;
 pub mod decrypt;
 pub mod encrypt;
+pub(crate) mod io;
 pub mod keys;
 pub mod sign;
+pub mod symmetric;
 pub mod verify;
+
+/// libgpg-error's GPG_ERR_SOURCE_GPG (2) and GPG_ERR_GENERAL (1).
+const GENERAL_FAILURE: &str = "[GNUPG:] FAILURE gpg-exit 33554433";
 
 /// Pick the human-facing UID for a key.
 ///

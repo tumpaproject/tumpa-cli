@@ -7,8 +7,9 @@ tclig, gpg, gpg2 \- use the Tumpa keystore through a subset of the GnuPG interfa
 .RI [ file ]
 .SH DESCRIPTION
 .B tclig
-supports Git signing and verification, encryption, decryption and
-colon-delimited key listings.
+supports Git signing and verification, public-key and symmetric
+encryption, decryption, key import and public-only export,
+fingerprint listings and dearmoring.
 Debian alternatives can select it for both
 .B gpg
 and
@@ -19,12 +20,16 @@ to see its options.
 .PP
 Use
 .BR tcli (1)
-to import and manage keys.
+for other key management, including card status.
 The default keystore is
 .IR ~/.tumpa/keys.db ;
 set
 .B TUMPA_KEYSTORE
 to choose a different database.
+Use
+.B \-\-homedir DIR
+for an isolated
+.IR DIR/keys.db .
 GnuPG configuration and keyrings are separate.
 .SH COMPATIBILITY
 Signing reads standard input and writes standard output.
@@ -32,11 +37,10 @@ Specify the signing key with
 .B \-u
 or
 .BR \-\-default\-key .
-The options
 .B \-\-batch
-and
+disables interactive symmetric passphrase prompts.
 .B \-\-status\-fd
-are accepted but ignored.
+emits records for key import/export and encryption or decryption.
 .PP
 For valid detached signatures from keys in its keystore,
 .B tclig

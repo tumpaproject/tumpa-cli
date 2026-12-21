@@ -46,25 +46,19 @@ Keep the upstream version in `debian/changelog` in sync with `Cargo.toml`.
 ## Check compatibility before switching
 
 `tclig` implements a subset of GnuPG's command line. On Debian, the
-original `/usr/bin/gpg2` is a link to `/usr/bin/gpg`. GnuPG 2.4.7 and
-2.4.9 advertise the same 429 long and 20 short option names, including
-aliases and excluding section headings. `tclig` 0.6.5 accepts 33 of
-the long names and 10 of the short ones. Check the actual commands
-used by your applications, including any that use GPGME.
+original `/usr/bin/gpg2` is a link to `/usr/bin/gpg`. Check the actual
+commands used by your applications, including any that use GPGME.
 
-- Use `tcli import`, `tcli export`, `tcli list` and `tcli card status`
-  for key management. `tclig` lacks `--import`, `--export`,
-  `--fingerprint`, `--generate-key` and `--card-status`.
-- The missing short options are `-F`, `-K`, `-N`, `-R`, `-c`, `-f`,
-  `-i`, `-k`, `-n` and `-z`. For `-k` and `-K`, `tclig` accepts
-  `--list-keys` and `--list-secret-keys`, respectively.
-- Other gaps include `--dearmor`, `--symmetric`, `--homedir`, `--keyring`,
-  `--trust-model`, `--pinentry-mode` and `--passphrase-fd`.
-- Some options are accepted for compatibility and ignored, including
-  `--batch`, `--status-fd`, `--compress-algo` and `--trusted-key`.
-  Key listings always use colon format. Signing requires `-u` or
-  `--default-key`, reads stdin and writes stdout. Use `tcli sign` for
-  named input and output files.
+- `tclig` supports `--import`, public-only `--export`, `--fingerprint`,
+  `--dearmor`, `--homedir`, symmetric encryption (`-c`), and colon key
+  listings. Use `tcli` for other key management, including card status.
+  `tclig` does not support `--generate-key` or `--card-status`.
+- Other gaps include `--keyring` and `--trust-model`. Some compatibility
+  options are ignored, including `--compress-algo` and `--trusted-key`.
+- `--status-fd` emits records for key import/export and encryption or
+  decryption. `--batch` disables interactive symmetric passphrase prompts.
+  Signing requires `-u` or `--default-key`, reads stdin and writes stdout.
+  Use `tcli sign` for named input and output files.
 - Detached verification accepts `--verify SIGNATURE FILE` or
   `--verify SIGNATURE -` for stdin. Omitting the data file also reads
   stdin. Check the exit status: 0 for a valid signature, 1 for a bad
@@ -79,8 +73,9 @@ python3 tests/compare_gpg_options.py "$bin/tclig" \
     /usr/bin/gpg /usr/bin/gpg2
 ```
 
-If you need the full GnuPG interface, use the [Cargo installation](../README.md#from-source)
-and select `tclig` in individual programs.
+If an application needs unsupported GnuPG options, keep GnuPG installed.
+Use the [Cargo installation](../README.md#from-source) to select `tclig`
+only in applications whose commands it supports.
 
 ## Locate the packages
 
