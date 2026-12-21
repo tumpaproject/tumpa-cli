@@ -320,7 +320,7 @@ fn import_one_key(keystore: &KeyStore, key: PublicOrSecret) -> Result<ImportedKe
 
 /// GnuPG's --export-secret-subkeys leaves a GNU dummy (mode 1)
 /// in place of unavailable material. Mode 2 denotes a card reference.
-fn is_gnu_stub(params: &SecretParams) -> bool {
+pub(crate) fn is_gnu_stub(params: &SecretParams) -> bool {
     let SecretParams::Encrypted(params) = params else {
         return false;
     };
@@ -330,12 +330,6 @@ fn is_gnu_stub(params: &SecretParams) -> bool {
     };
     matches!(s2k, StringToKey::Private { typ: 101, unknown }
         if matches!(unknown.as_ref(), [0, b'G', b'N', b'U', 1 | 2, ..]))
-}
-
-pub(crate) fn primary_is_stub(raw: &[u8]) -> Result<bool> {
-    Ok(
-        matches!(stored_key(raw)?, PublicOrSecret::Secret(k) if is_gnu_stub(k.primary_key.secret_params())),
-    )
 }
 
 fn secret_count(key: &PublicOrSecret) -> usize {

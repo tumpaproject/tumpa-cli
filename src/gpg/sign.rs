@@ -76,11 +76,7 @@ pub fn sign(
 
     // Open keystore and resolve the signer key
     let keystore = store::open_keystore(keystore_path)?;
-    let (key_data, key_info) = store::resolve_signer(&keystore, signer_id)?;
-    // libtumpa::sign_detached also calls ensure_key_usable_for_signing, but
-    // we keep this early to surface the same error message git users have
-    // seen historically.
-    store::ensure_key_usable_for_signing(&key_info)?;
+    let (key_data, key_info) = store::resolve_for_signing(&keystore, signer_id)?;
 
     // Track which card was used so we can emit the historical
     // `tcli: Signed with card <ident> ...` message after libtumpa returns.
@@ -139,11 +135,6 @@ pub fn sign(
                     }
                     let pass: Passphrase = prompt_key_passphrase(key_info)
                         .map_err(|e| libtumpa::Error::Sign(format!("pinentry: {e}")))?;
-                    // Pre-op verify for software keys: try to unlock
-                    // the secret-key packet with the passphrase. Same
-                    // motivation as the card-PIN case above.
-                    verify_software_passphrase(&key_data, &pass, &key_info.fingerprint)
-                        .map_err(|e| libtumpa::Error::Sign(format!("{e}")))?;
                     *last_secret.borrow_mut() = Some(pass.clone());
                     Ok(Secret::Passphrase(pass))
                 }
@@ -164,7 +155,11 @@ pub fn sign(
         }
         Err(e) => {
             pinentry::clear_all_cached_secrets(&key_info.fingerprint);
-            return Err(anyhow!("{e}"));
+            return Err(detached_sign_error(
+                e,
+                &key_info,
+                card_ident_used.borrow().is_some(),
+            ));
         }
     };
 
@@ -235,6 +230,17 @@ pub fn sign(
     Ok(())
 }
 
+pub(crate) fn detached_sign_error(
+    error: libtumpa::Error,
+    key_info: &wecanencrypt::KeyInfo,
+    card_attempted: bool,
+) -> anyhow::Error {
+    if !key_info.is_secret && !card_attempted {
+        return anyhow!(error).context("No matching smartcard available");
+    }
+    error.into()
+}
+
 /// Prompt the user for the card PIN via pinentry, including card-status
 /// context (cardholder, signature counter) when available.
 ///
@@ -265,7 +271,8 @@ pub(crate) fn prompt_card_pin(
     pinentry::get_passphrase(&desc, "PIN", Some(&key_info.fingerprint))
 }
 
-/// Prompt the user for the secret-key passphrase via pinentry.
+/// The operation validates the passphrase against the selected key.
+/// The primary key may be a smartcard stub even with local secret subkeys.
 ///
 /// Returns `Zeroizing<String>` so the secret is wiped from memory when
 /// the value is dropped — never converted to a plain `String`.
@@ -371,26 +378,6 @@ pub fn verify_card_pin(
     }
 }
 
-/// Software-key counterpart of [`verify_card_pin`].
-///
-/// Calls `wecanencrypt::verify_software_passphrase`, which tries to
-/// unlock the primary secret-key packet without performing any crypto
-/// op. On Err, clears the agent's cached passphrase for
-/// `fingerprint`.
-pub(crate) fn verify_software_passphrase(
-    key_data: &[u8],
-    pass: &Zeroizing<String>,
-    fingerprint: &str,
-) -> Result<()> {
-    match wecanencrypt::verify_software_passphrase(key_data, pass.as_str()) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            pinentry::clear_cached_passphrase(fingerprint);
-            Err(anyhow!("Passphrase verification failed: {e}"))
-        }
-    }
-}
-
 enum SecretKind {
     Pin,
     Passphrase,
@@ -423,8 +410,7 @@ pub fn clearsign(
         .context("Failed to read data from stdin")?;
 
     let keystore = store::open_keystore(keystore_path)?;
-    let (key_data, key_info) = store::resolve_signer(&keystore, signer_id)?;
-    store::ensure_key_usable_for_signing(&key_info)?;
+    let (key_data, key_info) = store::resolve_for_signing(&keystore, signer_id)?;
 
     let card_ident_used: RefCell<Option<String>> = RefCell::new(None);
     let card_pin_rejected: RefCell<Option<String>> = RefCell::new(None);
@@ -460,8 +446,6 @@ pub fn clearsign(
             }
             let pass: Passphrase = prompt_key_passphrase(key_info)
                 .map_err(|e| libtumpa::Error::Sign(format!("pinentry: {e}")))?;
-            verify_software_passphrase(&key_data, &pass, &key_info.fingerprint)
-                .map_err(|e| libtumpa::Error::Sign(format!("{e}")))?;
             *last_secret.borrow_mut() = Some(pass.clone());
             Ok(Secret::Passphrase(pass))
         }
@@ -553,8 +537,7 @@ pub fn sign_inline(
         .context("Failed to read data from stdin")?;
 
     let keystore = store::open_keystore(keystore_path)?;
-    let (key_data, key_info) = store::resolve_signer(&keystore, signer_id)?;
-    store::ensure_key_usable_for_signing(&key_info)?;
+    let (key_data, key_info) = store::resolve_for_signing(&keystore, signer_id)?;
 
     if !key_info.is_secret {
         return Err(anyhow!(
@@ -566,7 +549,6 @@ pub fn sign_inline(
 
     let passphrase: Passphrase =
         prompt_key_passphrase(&key_info).map_err(|e| anyhow!("pinentry: {e}"))?;
-    verify_software_passphrase(&key_data, &passphrase, &key_info.fingerprint)?;
 
     let signed = wecanencrypt::sign_bytes(&key_data, &buffer, passphrase.as_str())
         .map_err(|e| {

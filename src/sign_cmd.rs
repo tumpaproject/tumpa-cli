@@ -31,16 +31,13 @@ use libtumpa::{Passphrase, Pin};
 
 use crate::cli::is_stdio;
 use crate::gpg::sign::{
-    prompt_card_pin, prompt_key_passphrase, verify_card_pin, verify_software_passphrase,
-    CardPinError,
+    detached_sign_error, prompt_card_pin, prompt_key_passphrase, verify_card_pin, CardPinError,
 };
 use crate::pinentry;
 use crate::store;
 
-/// Shared pinentry / pre-verify / secret-capture logic for `cmd_sign`
-/// and `cmd_sign_inline`, so the card-fallback rules (rejected PIN
-/// blocks fallback, transport errors do not) cannot diverge between
-/// the two commands.
+/// Both signing commands block software fallback on PIN rejection and
+/// allow it on card transport errors.
 struct SignSecrets {
     /// Card that was asked for a PIN, for the post-sign messages.
     card_ident_used: RefCell<Option<String>>,
@@ -61,11 +58,7 @@ impl SignSecrets {
         }
     }
 
-    fn handle(
-        &self,
-        key_data: &[u8],
-        req: SecretRequest<'_>,
-    ) -> std::result::Result<Secret, libtumpa::Error> {
+    fn handle(&self, req: SecretRequest<'_>) -> std::result::Result<Secret, libtumpa::Error> {
         match req {
             SecretRequest::CardPin {
                 card_ident,
@@ -100,8 +93,6 @@ impl SignSecrets {
                 }
                 let pass: Passphrase = prompt_key_passphrase(key_info)
                     .map_err(|e| libtumpa::Error::Sign(format!("pinentry: {e}")))?;
-                verify_software_passphrase(key_data, &pass, &key_info.fingerprint)
-                    .map_err(|e| libtumpa::Error::Sign(format!("{e}")))?;
                 *self.last_secret.borrow_mut() = Some(pass.clone());
                 Ok(Secret::Passphrase(pass))
             }
@@ -119,14 +110,11 @@ pub fn cmd_sign(
 ) -> Result<()> {
     let data = read_input(input)?;
     let keystore = store::open_keystore(keystore_path)?;
-    let (key_data, key_info) = store::resolve_signer(&keystore, with_key)?;
-    store::ensure_key_usable_for_signing(&key_info)?;
+    let (key_data, key_info) = store::resolve_for_signing(&keystore, with_key)?;
 
     let secrets = SignSecrets::new();
 
-    let result = libtumpa_sign_detached(&key_data, &key_info, &data, |req| {
-        secrets.handle(&key_data, req)
-    });
+    let result = libtumpa_sign_detached(&key_data, &key_info, &data, |req| secrets.handle(req));
 
     let (armored_signature, backend) = match result {
         Ok(ok) => {
@@ -142,7 +130,11 @@ pub fn cmd_sign(
         }
         Err(e) => {
             pinentry::clear_all_cached_secrets(&key_info.fingerprint);
-            return Err(anyhow!("{e}"));
+            return Err(detached_sign_error(
+                e,
+                &key_info,
+                secrets.card_ident_used.borrow().is_some(),
+            ));
         }
     };
 
@@ -193,14 +185,11 @@ pub fn cmd_sign_inline(
 ) -> Result<()> {
     let data = read_input(input)?;
     let keystore = store::open_keystore(keystore_path)?;
-    let (key_data, key_info) = store::resolve_signer(&keystore, with_key)?;
-    store::ensure_key_usable_for_signing(&key_info)?;
+    let (key_data, key_info) = store::resolve_for_signing(&keystore, with_key)?;
 
     let secrets = SignSecrets::new();
 
-    let result = libtumpa_sign_cleartext(&key_data, &key_info, &data, |req| {
-        secrets.handle(&key_data, req)
-    });
+    let result = libtumpa_sign_cleartext(&key_data, &key_info, &data, |req| secrets.handle(req));
 
     let (signed, backend) = match result {
         Ok((bytes, backend)) => {

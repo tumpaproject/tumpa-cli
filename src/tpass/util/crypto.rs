@@ -218,12 +218,9 @@ pub fn sign_file_detached(
     );
 
     for signer_id in signer_ids {
-        let Ok((key_data, key_info)) = store::resolve_signer(&keystore, signer_id) else {
+        let Ok((key_data, key_info)) = store::resolve_for_signing(&keystore, signer_id) else {
             continue;
         };
-        if libtumpa::store::ensure_key_usable_for_signing(&key_info).is_err() {
-            continue;
-        }
         if !key_info.is_secret {
             continue;
         }

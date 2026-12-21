@@ -15,10 +15,7 @@ use libtumpa::{Passphrase, Pin};
 use zeroize::Zeroizing;
 
 use crate::card_touch::{self, Op as TouchOp};
-use crate::gpg::sign::{
-    prompt_card_pin, prompt_key_passphrase, verify_card_pin, verify_software_passphrase,
-    CardPinError,
-};
+use crate::gpg::sign::{prompt_card_pin, prompt_key_passphrase, verify_card_pin, CardPinError};
 use crate::pinentry;
 use crate::store;
 
@@ -193,8 +190,7 @@ fn sign_and_encrypt_dispatch(
     plaintext: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>> {
-    let (key_data, key_info) = store::resolve_signer(keystore, signer_id)?;
-    store::ensure_key_usable_for_signing(&key_info)?;
+    let (key_data, key_info) = store::resolve_for_signing(keystore, signer_id)?;
 
     // Try a connected card first.
     let card_attempt = match libtumpa::encrypt::find_signing_card_for_encrypt(&key_data) {
@@ -271,17 +267,6 @@ fn sign_and_encrypt_dispatch(
 
     let passphrase: Passphrase =
         prompt_key_passphrase(&key_info).map_err(|e| anyhow!("pinentry: {e}"))?;
-    // Pre-op verify (software-key counterpart of the card branch
-    // above): unlock the secret-key packet so a wrong passphrase
-    // surfaces before we start the sign-then-encrypt op. If the
-    // card had also failed, fold its error into the message so the
-    // user sees the full picture rather than just "passphrase wrong".
-    if let Err(e) = verify_software_passphrase(&key_data, &passphrase, &key_info.fingerprint) {
-        return Err(match card_attempt {
-            Some(card_err) => anyhow!("software fallback failed: {e}; {card_err}"),
-            None => e,
-        });
-    }
 
     let ciphertext = wecanencrypt::sign_and_encrypt_to_multiple(
         &key_data,

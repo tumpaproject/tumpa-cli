@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::card_touch::{self, Op as TouchOp};
 use crate::gpg::io::{read_input, write_output};
-use crate::gpg::sign::{verify_card_pin, verify_software_passphrase, CardPinError};
+use crate::gpg::sign::{verify_card_pin, CardPinError};
 use crate::gpg::{primary_uid, symmetric};
 use crate::pinentry;
 use crate::store;
@@ -204,16 +204,6 @@ fn try_decrypt_on_card(
     }
 }
 
-/// For a subkey-only backup the primary cannot be unlocked. In that case
-/// libtumpa checks the password on the addressed secret subkey during
-/// decryption. Both software paths cache only after successful decryption.
-fn verify_decryption_passphrase(data: &[u8], pass: &Passphrase, fp: &str) -> Result<()> {
-    if !crate::keystore::primary_is_stub(data)? {
-        verify_software_passphrase(data, pass, fp)?;
-    }
-    Ok(())
-}
-
 /// Software fallback: find a secret key in the keystore for one of the
 /// recipient key IDs, prompt for its passphrase, and decrypt.
 fn decrypt_with_software(
@@ -240,7 +230,6 @@ fn decrypt_with_software(
     // expects directly without a plaintext `to_string()` copy.
     let passphrase: Passphrase =
         pinentry::get_passphrase(&desc, "Passphrase", Some(&key_info.fingerprint))?;
-    verify_decryption_passphrase(&key_data, &passphrase, &key_info.fingerprint)?;
 
     match ltd::decrypt_with_key(&key_data, ciphertext, &passphrase) {
         Ok(z) => {
@@ -387,7 +376,6 @@ fn decrypt_and_verify_with_software(
     );
     let passphrase: Passphrase =
         pinentry::get_passphrase(&desc, "Passphrase", Some(&key_info.fingerprint))?;
-    verify_decryption_passphrase(&key_data, &passphrase, &key_info.fingerprint)?;
 
     match ltd::decrypt_and_verify_with_key(keystore, &key_data, ciphertext, &passphrase) {
         Ok(r) => {
