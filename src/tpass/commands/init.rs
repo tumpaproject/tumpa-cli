@@ -298,6 +298,13 @@ pub fn checked_store_path(prefix: &Path, path: &str) -> Result<PathBuf> {
     Ok(joined)
 }
 
+/// PassFF uses a leading slash to address entries from the password-store root.
+pub fn checked_entry<'a>(prefix: &Path, path: &'a str) -> Result<(&'a str, PathBuf)> {
+    let name = path.strip_prefix('/').unwrap_or(path).trim_end_matches('/');
+    anyhow::ensure!(!name.is_empty(), "Error: a password name is required.");
+    Ok((name, checked_passfile_path(prefix, name)?))
+}
+
 pub fn checked_passfile_path(prefix: &Path, path: &str) -> Result<PathBuf> {
     let clean = path.trim_end_matches('/');
     check_sneaky_paths(&[clean])?;
