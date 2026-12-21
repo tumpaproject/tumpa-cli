@@ -50,7 +50,7 @@ For native Windows builds, YubiKey setup, and Git signing from PowerShell or WSL
 - **OpenPGP card support** -- cards are tried first for signing, decryption, and SSH auth. Tested against **YubiKey 4/5** (RSA 2048/4096, NIST P-256/P-384; Curve25519 on firmware ≥ 5.2.3) and **Nitrokey 3** (RSA and `Cv25519Modern` — Ed25519 + X25519 per RFC 9580). Nitrokey rejects legacy `Cv25519` (EdDSALegacy + ECDH/Curve25519) along with `Ed448` and `X448` keys at upload time
 - **Unified agent** -- caches passphrases for GPG operations + optional SSH agent
 - **Key management** -- import, export, search, delete, and fetch keys via WKD
-- **SSH agent** -- serve authentication subkeys from the keystore and connected cards, plus plain OpenSSH private keys from `~/.ssh` (passphrases prompted via pinentry and cached)
+- **SSH agent** -- serve OpenPGP authentication subkeys, OpenSSH files in `~/.ssh`, and [selected PIV keys](docs/ssh-piv.md) on Linux and macOS
 - **Passphrase handling** -- agent cache, pinentry, `TUMPA_PASSPHRASE` env var, or terminal prompt
 - **Compatible with [multiverse/bump-tag](https://github.com/SUNET/multiverse)** -- produces the `[GNUPG:]` status lines git expects
 
@@ -502,6 +502,11 @@ tcli agent --ssh -H unix:///tmp/tcli.sock   # custom SSH socket
 tcli agent --cache-ttl 3600                 # custom TTL (1 hour)
 ```
 
+For an existing YubiKey PIV key, inspect the slot with `tcli piv status 9A`
+and select its SSH fingerprint with `--piv-key`. See [PIV over SSH](docs/ssh-piv.md)
+for public-key export, backup tokens, agent configuration and a forwarded
+`sudo` example.
+
 ### Starting the agent automatically
 
 #### macOS (Homebrew)
@@ -605,7 +610,8 @@ export SSH_AUTH_SOCK=$(tcli socket ssh)
 - Passphrases are cached in memory with a configurable TTL (default 30 min)
 - SSH authentication keys from the keystore and connected cards are served
 - Ed25519, ECDSA (P-256, P-384, P-521), and RSA keys are supported
-- Card-based keys are listed if the card's auth key fingerprint is in the keystore
+- OpenPGP cards require a matching authentication subkey in the keystore
+- PIV keys are selected by slot and SSH fingerprint, independently of the keystore
 - The agent socket (`~/.tumpa/agent.sock`) is created with 0600 permissions
 
 ## Supported key types
@@ -639,8 +645,8 @@ The agent serves authentication subkeys as SSH identities:
 | ECDSA P-521 | `ecdsa-sha2-nistp521` | Supported |
 | RSA 2048/4096 | `ssh-rsa` | Supported |
 
-Card-based SSH authentication works for all algorithms the card
-hardware supports.
+PIV supports ECDSA P-256 (`ecdsa-sha2-nistp256`). The token enforces
+its PIN and touch policies.
 
 See [ADR 0001](docs/adr/0001-ssh-agent-support.md) for the full
 architectural rationale and algorithm details.
@@ -680,6 +686,9 @@ key it needs. `just test-gpg-compat` also generates disposable keys.
 Set `GPG` to the genuine GnuPG binary if `gpg` invokes `tclig`.
 Running the signing and password-store suites individually requires
 a test secret key and `TUMPA_PASSPHRASE`.
+On Linux, `python3 tests/test_piv_agent.py` and
+`python3 tests/test_piv_openpgp.py` use disposable keys and simulated
+readers after `cargo build`. See the scripts for prerequisites.
 
 ## License
 

@@ -69,6 +69,11 @@ libc = "0.2"
 
 # SSH agent
 ssh-agent-lib = "0.5"
+card-backend-pcsc = "0.5.2"
+# Keep in sync with wecanencrypt's card backend and PIN error mapping.
+openpgp-card = "0.7.4"
+keyroost-piv = "0.17"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # ed25519/rsa enable signing for on-disk ~/.ssh keys; encryption enables
 # decrypting passphrase-protected OpenSSH private keys.
 ssh-key = { version = "0.6", features = ["p256", "p384", "p521", "ed25519", "rsa", "encryption"] }
@@ -114,10 +119,3 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [dev-dependencies]
 # ssh-key uses rand_core 0.6 for test key generation.
 rand_core = { version = "0.6", features = ["getrandom"] }
-# Must resolve to the same version wecanencrypt uses: the
-# card_pin_error_classification test drives real openpgp-card errors
-# through wecanencrypt's From<openpgp_card::Error> conversion to prove
-# a wrong PIN classifies as Rejected end-to-end (wecanencrypt matches
-# on the error's Display text, so a version skew would test the wrong
-# strings).
-openpgp-card = "0.7.4"

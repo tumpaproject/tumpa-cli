@@ -1,13 +1,12 @@
 use std::convert::TryFrom;
 use std::path::PathBuf;
 
+use crate::ssh::piv;
 use clap::{Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
-/// tcli — key management and SSH agent for the tumpa keystore.
+/// tcli — OpenPGP key management and SSH agent.
 ///
-/// Human-facing commands: list, import, export, describe, search,
-/// fetch, delete, sign, verify, card, agent, ssh-agent, ssh-export.
 /// For the GPG drop-in that git and pass invoke, see `tclig`.
 #[derive(Parser, Debug)]
 #[clap(name = "tcli", version)]
@@ -192,6 +191,11 @@ pub enum Command {
     #[clap(subcommand)]
     Card(CardCommand),
 
+    /// Inspect an existing PIV key without a PIN or touch.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[clap(subcommand)]
+    Piv(PivCommand),
+
     /// Manage the running agent's in-memory credential cache.
     #[clap(subcommand)]
     Cache(CacheCommand),
@@ -217,6 +221,9 @@ pub enum Command {
         /// Passphrase cache TTL in seconds (default 1800 = 30 min).
         #[clap(long, default_value = "1800")]
         cache_ttl: u64,
+
+        #[clap(flatten)]
+        piv: PivOptions,
     },
 
     /// Run only the SSH agent daemon (no GPG passphrase cache socket).
@@ -229,6 +236,9 @@ pub enum Command {
         #[cfg_attr(windows, clap(help = "Local Windows named pipe for the SSH agent."))]
         #[clap(short = 'H', long)]
         host: String,
+
+        #[clap(flatten)]
+        piv: PivOptions,
     },
 
     /// Export the SSH public key for a given OpenPGP key.
@@ -245,6 +255,42 @@ pub enum Command {
         /// Target shell.
         #[clap(value_enum)]
         shell: Shell,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+pub struct PivOptions {
+    /// Serve an existing PIV P-256 key over SSH. Repeat for additional keys.
+    #[cfg_attr(
+        any(target_os = "linux", target_os = "macos"),
+        clap(
+            long = "piv-key",
+            env = "TUMPA_PIV_KEYS",
+            value_delimiter = ',',
+            value_name = "SLOT=SHA256:FINGERPRINT"
+        )
+    )]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), clap(skip))]
+    keys: Vec<piv::Selection>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Subcommand, Debug)]
+pub enum PivCommand {
+    /// Show the SSH fingerprint, origin and policies on each connected token.
+    Status {
+        /// Hexadecimal PIV key slot, e.g. 9A.
+        #[clap(value_parser = piv::parse_slot)]
+        slot: keyroost_piv::Slot,
+    },
+    /// Print one OpenSSH public key to stdout.
+    SshExport {
+        /// Hexadecimal PIV key slot, e.g. 9A.
+        #[clap(value_parser = piv::parse_slot)]
+        slot: keyroost_piv::Slot,
+        /// Select the key by SHA256 fingerprint when several tokens are present.
+        #[clap(value_parser = piv::parse_fingerprint)]
+        fingerprint: Option<ssh_key::Fingerprint>,
     },
 }
 
@@ -300,9 +346,7 @@ pub enum CardCommand {
 
     /// Link cards already provisioned with keys whose certs are in the keystore.
     ///
-    /// Walks every connected card and writes a `card_keys` row for each
-    /// slot whose fingerprint matches a key in the keystore. Required for
-    /// the SSH agent to find card-backed authentication keys.
+    /// Record matching OpenPGP slots in the keystore for `tcli describe`.
     Link {
         /// Print the matches that would be written and exit; touch nothing.
         #[clap(long)]
@@ -358,10 +402,14 @@ pub enum Mode {
         ssh: bool,
         ssh_host: Option<String>,
         cache_ttl: u64,
+        piv_keys: Vec<piv::Selection>,
     },
     SshAgent {
         host: String,
+        piv_keys: Vec<piv::Selection>,
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Piv(PivCommand),
     SshExport {
         key_id: String,
         ssh_pubkey_file: PathBuf,
@@ -590,6 +638,8 @@ fn mode_from_subcommand(cmd: Command) -> Result<Mode, String> {
         }
 
         Command::Card(card) => mode_from_card(card),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::Piv(piv) => Ok(Mode::Piv(piv)),
 
         Command::Cache(cache) => mode_from_cache(cache),
 
@@ -601,13 +651,18 @@ fn mode_from_subcommand(cmd: Command) -> Result<Mode, String> {
             ssh,
             host,
             cache_ttl,
+            piv,
         } => Ok(Mode::Agent {
             ssh,
             ssh_host: host,
             cache_ttl,
+            piv_keys: piv.keys,
         }),
 
-        Command::SshAgent { host } => Ok(Mode::SshAgent { host }),
+        Command::SshAgent { host, piv } => Ok(Mode::SshAgent {
+            host,
+            piv_keys: piv.keys,
+        }),
 
         Command::SshExport {
             key_id,
@@ -1133,6 +1188,7 @@ mod tests {
                 ssh,
                 ssh_host,
                 cache_ttl,
+                ..
             } => {
                 assert!(!ssh);
                 assert!(ssh_host.is_none());
@@ -1153,7 +1209,7 @@ mod tests {
     #[test]
     fn ssh_agent_subcommand_with_host() {
         match parse(&["ssh-agent", "-H", "unix:///tmp/tcli-ssh.sock"]).unwrap() {
-            Mode::SshAgent { host } => assert_eq!(host, "unix:///tmp/tcli-ssh.sock"),
+            Mode::SshAgent { host, .. } => assert_eq!(host, "unix:///tmp/tcli-ssh.sock"),
             other => panic!(
                 "expected SshAgent, got {:?}",
                 std::mem::discriminant(&other)

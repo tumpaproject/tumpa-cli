@@ -107,17 +107,29 @@ pub fn touch_prompt(op: TouchOp, card_serial: Option<&str>) {
         let (headline, supporting) = render(op, card_serial);
         log::info!("touch banner: op={op:?} headline={headline:?} body={supporting:?}");
 
-        #[cfg(target_os = "macos")]
-        post_macos(&headline, &supporting);
-
-        #[cfg(target_os = "linux")]
-        post_linux(&headline, &supporting);
+        post(&headline, &supporting);
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (op, card_serial);
     }
+}
+
+pub(crate) fn piv_touch_prompt(slot: u8, fingerprint: &str) {
+    post(
+        &format!("Touch your YubiKey to sign with PIV {slot:02X}"),
+        fingerprint,
+    );
+}
+
+fn post(headline: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    post_macos(headline, body);
+    #[cfg(target_os = "linux")]
+    post_linux(headline, body);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (headline, body);
 }
 
 /// Post via `terminal-notifier` synchronously. We capture stderr so the

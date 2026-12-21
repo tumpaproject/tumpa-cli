@@ -111,6 +111,10 @@ TUMPA_KEYSTORE=/home/alice/keys-alt.db
 RUST_LOG=info
 ```
 
+The combined and SSH-only services also accept `TUMPA_PIV_KEYS` for
+[selected PIV keys](../../docs/ssh-piv.md). The cache-only service
+rejects this setting. Restart the chosen service after editing the file.
+
 **Do not** put `TUMPA_PASSPHRASE=…` here — it defeats the pinentry
 prompt and puts your passphrase in a file readable by anyone who
 compromises your account.

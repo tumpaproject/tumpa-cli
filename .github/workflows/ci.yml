@@ -51,7 +51,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             pcscd libpcsclite-dev pcsc-tools \
-            libsqlite3-dev tree gnupg pass git
+            libsqlite3-dev tree gnupg pass git \
+            openssh-client python3-cryptography
 
       # Install the jcecard IFD handler: a virtual OpenPGP smartcard
       # that speaks the full IMPORT KEY APDU flow wecanencrypt needs
@@ -124,6 +125,12 @@ jobs:
       - name: Test git commit signing (test_git_sign.sh)
         working-directory: tumpa-cli
         run: ./tests/test_git_sign.sh
+
+      - name: Test SSH agents with simulated PIV and OpenPGP tokens
+        working-directory: tumpa-cli
+        run: |
+          /usr/bin/python3 -B tests/test_piv_agent.py
+          /usr/bin/python3 -B tests/test_piv_openpgp.py
 
       # Rebuild with the experimental feature on. Only this binary
       # has `--upload-to-card` and `--reset-card`; test_upload_card.sh
