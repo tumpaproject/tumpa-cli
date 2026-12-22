@@ -245,22 +245,60 @@ Accepts armored and binary OpenPGP files. For directories, imports all
 A path of `-` (or no paths at all) reads a keyring from stdin. Any
 input — file, directory entry, process substitution, or stdin — may
 contain **multiple keys concatenated**, the shape `gpg --export`
-produces. Every key in the stream is imported or merged; a malformed
-key is reported and skipped without aborting the rest.
+produces. Both `tcli import` and `tclig --import` process the other
+files after an input fails, then exit with a nonzero status. Successfully
+imported keys remain in the keystore. `tclig` accepts files and stdin;
+use `tcli` for directory imports.
 
-When importing a key that already exists in the keystore, `tcli` merges
-the new data into the existing certificate instead of skipping it. This
+Import checks the self-signatures that bind user IDs, attributes and
+subkeys to the primary key. A failed binding check rejects that
+certificate before it can modify an existing entry. Third-party
+certifications are preserved. Verify the fingerprint independently
+before relying on a key's claimed identity.
+
+Both commands verify primary key revocations, including a revocation
+appended after the last subkey of a binary certificate. You can also
+import a standalone revocation if the matching key is already stored.
+Only the primary key's own revocation signature is supported.
+
+GnuPG adds a safety prefix to its automatic `.rev` backup. If you
+intend to revoke that key, work on a copy and remove the leading
+colon from the `:-----BEGIN PGP PUBLIC KEY BLOCK-----` line before
+importing it. If a previous import lost a revocation, reimport the
+original revoked certificate or the revocation itself.
+
+```sh
+tclig --import alice.asc bob.gpg
+gpg --export | tclig --import
+tclig --quiet --status-fd 1 --import alice.asc
+```
+
+Use the real GnuPG executable for `gpg --export` if you have installed
+`tclig` under the name `gpg`. `tclig` sends diagnostics to stderr and
+leaves stdout free by default. `--status-fd` enables records such as
+`IMPORT_OK` and `IMPORT_RES` for scripts. Check the exit status too:
+an import can report success for one key and fail on another input.
+When a command writes key data or plaintext to stdout, use a separate
+descriptor for status records.
+
+Both commands merge new data into an existing certificate. This
 picks up renewed expiry dates, new third-party certifications, updated
 subkey bindings, and new user IDs. If the imported data is identical to
 what's already stored, the key is reported as "Unchanged".
 
+A backup from `gpg --export-secret-subkeys` can decrypt messages
+addressed to an included decryption subkey. Import a matching full
+backup to restore the missing primary. Importing the partial backup
+again preserves the restored secret material.
+
 ```
 $ tcli import updated_key.asc
-Updated A85FF376759C994A... (Alice <alice@example.com>) — merged new signatures
+Updated A85FF376759C994A... (Alice <alice@example.com>) — merged new key data
 ```
 
-See [ADR 0006](adr/0006-import-from-gpg-and-stdin.md) for the design
-rationale behind multi-key and stdin support.
+See [ADR 0006](adr/0006-import-from-gpg-and-stdin.md) for multi-key
+and stdin support and [ADR 0012](adr/0012-gnupg-compatibility.md)
+for revocations and secret key restoration.
 
 ### Fetching keys via WKD
 
@@ -286,6 +324,17 @@ Shows algorithm, capabilities, UIDs (primary first), subkeys with
 full fingerprints, creation and expiry timestamps.
 
 ### Inspecting a key file before importing
+
+Use `tclig --show-keys` to inspect one or more files or a keyring on
+stdin without opening a keystore. A standalone revocation needs its
+certificate for inspection.
+
+```sh
+tclig --show-keys alice.asc bob.gpg
+gpg --export | tclig --show-keys --with-colons
+```
+
+For the detailed `tcli` view, use `describe`.
 
 ```
 tcli describe mykey.asc
@@ -315,6 +364,45 @@ tcli export <FINGERPRINT>                # armored to stdout
 tcli export <FINGERPRINT> -o key.asc     # armored to file
 tcli export <FINGERPRINT> --binary -o key.gpg  # binary format
 ```
+
+Both export commands strip secret primary keys and secret subkeys.
+`tclig --export` writes binary public certificates to stdout by default.
+Omit selectors to export all keys. Multiple selectors select the union
+of matches, with each certificate exported once. Use a fingerprint for
+an unambiguous selection; a name or email can match multiple user IDs.
+Use `<alice@example.com>` to match an exact mailbox and `=NAME` for
+an exact user ID. Short and long key IDs, subkey fingerprints, and
+grouped fingerprints copied from `--fingerprint` also work.
+
+By default a subkey match exports its entire certificate. Append `!`
+to a subkey fingerprint to include just that subkey with its primary
+key and user IDs. Append `!` to the primary fingerprint to omit all
+subkeys. Quote selectors containing `!`, `<`, or `>` in your shell.
+
+```sh
+tclig --export > public.gpg
+tclig --armor --export alice@example.com bob@example.com > keys.asc
+tclig --export -o alice.gpg alice@example.com
+```
+
+With no matches, `tclig --export` warns and returns success with no
+key data, as GnuPG does. Check for nonempty output or inspect
+`EXPORT_RES` with `--status-fd` if at least one key is required.
+
+### Removing ASCII armor
+
+```sh
+tclig --dearmor keys.asc
+tclig --dearmor -o keys.gpg keys.asc
+tclig --dearmor < keys.asc > public.gpg
+```
+
+The first command writes `keys.asc.gpg`. Use `-o -` for stdout with
+a named input. `--dearmor` decodes the original packet bytes, including
+any secret material in the input. It checks armor footers and any
+supplied checksum before writing. It does not access the keystore.
+For `tclig --dearmor` and `tclig --export`, use `--yes` to replace
+an existing `-o` file.
 
 ### Deleting keys
 
@@ -346,6 +434,29 @@ tclig --list-keys --with-colons <FINGERPRINT>
 tclig --list-secret-keys --with-colons
 ```
 
+Colon listings include `fpr` immediately after each `pub`, `sec`,
+`sub`, and `ssb` record. Field 10 of `fpr` contains the full fingerprint.
+Key records include the key size and OpenPGP algorithm number in fields
+3 and 4. In `uid` records, `\x3a` represents a colon and `\x5c`
+represents a backslash. Revoked identities remain visible. Field 2
+contains `r` for a revoked record, including every identity and
+subkey of a revoked primary. Field 12 of a primary record lists its
+signed key capabilities. Local availability of the corresponding
+secret key is a separate matter.
+
+For a human-readable listing, use `--fingerprint`. Repeat it to show
+subkey fingerprints as well:
+
+```sh
+tclig --fingerprint alice@example.com
+tclig --fingerprint --fingerprint
+tclig -K --with-colons --fingerprint
+```
+
+`-k` and `-K` are aliases for `--list-keys` and `--list-secret-keys`.
+Both retain `tclig`'s colon output by default. A filtered listing with
+no matches exits with status 2.
+
 ### Using a different keystore
 
 ```
@@ -357,6 +468,22 @@ Or set the environment variable:
 ```
 export TUMPA_KEYSTORE=/path/to/other/keys.db
 ```
+
+`tclig --homedir DIR` selects `DIR/keys.db` and bypasses the default
+agent for that invocation. Use a dedicated private directory. On Unix,
+Tumpa creates it with mode `0700` and the database with mode `0600`.
+Opening an existing keystore can tighten the permissions of its
+directory and database, so avoid shared directories.
+
+```sh
+tclig --homedir ./isolated --import keys.asc
+tclig --homedir ./isolated --fingerprint
+```
+
+`--homedir` and `--keystore` are mutually exclusive. Either takes
+precedence over `TUMPA_KEYSTORE`, then `TUMPA_DIR/keys.db`, then
+`~/.tumpa/keys.db`. `GNUPGHOME`, GnuPG configuration, trust databases,
+and GnuPG keyring files are independent of this Tumpa database.
 
 ---
 
@@ -884,6 +1011,75 @@ Produce ASCII-armored output:
 tclig -e -a -r <FINGERPRINT> -o secret.asc document.txt
 ```
 
+### Passphrase encryption
+
+`tclig --symmetric` (`-c`) uses AES-256 with integrity protection and
+an iterated, salted SHA-512 passphrase derivation. It needs no key pair.
+`--decrypt` recognizes these messages automatically. It can also read
+compressed messages and GnuPG 2.4's optional OCB format. Decryption
+checks integrity before releasing plaintext and rejects legacy symmetric
+messages without integrity protection.
+
+```sh
+tclig -c document.txt
+tclig -ac document.txt
+tclig -d document.txt.gpg
+tclig --symmetric -o - < document.txt > encrypted.gpg
+```
+
+Encryption of a named input defaults to `FILE.gpg` or `FILE.asc` with
+`--armor`. Decryption defaults to stdout, even for named inputs.
+Stdin defaults to stdout, and `-o -` selects stdout explicitly.
+Use `--yes` to replace a file when encrypting or decrypting a symmetric
+message. Wrong passphrases and integrity failures return a nonzero
+status and leave the destination untouched. Named output files are
+staged privately and must be regular files. Use `-o -` for pipes.
+
+Interactive encryption prompts twice. Message passphrases bypass
+the key and PIN cache. For automation, use `--passphrase-fd` or
+`--passphrase-file` with a protected source:
+
+```sh
+tclig --batch --pinentry-mode loopback --passphrase-fd 0 \
+    -c document.txt < passphrase-file
+tclig --batch --passphrase-file passphrase-file \
+    -d document.txt.gpg
+```
+
+The first line supplies the passphrase, including any leading and
+trailing spaces. The line can contain up to 65,536 bytes including
+its line ending, and cannot contain a NUL byte. An explicit source
+takes precedence over `TUMPA_PASSPHRASE`. Avoid `--passphrase STRING`
+on shared machines because process listings can expose its value.
+`--batch` and `--pinentry-mode loopback` disable interactive prompts
+for symmetric messages. Empty passphrases are rejected. With
+`--passphrase-fd 0` and no input file, stdin carries the passphrase
+line followed by the message. On Windows, use stdin or a passphrase
+file; additional Unix file descriptors are unavailable.
+
+`--symmetric` is a standalone encryption mode. Combining it with
+recipient encryption or signing is unsupported. When decrypting a
+message with both a visible key recipient and a passphrase recipient,
+`tclig` tries the key by default. Supply `--passphrase-file`,
+`--passphrase-fd` or `--passphrase` to select the message password.
+These options fail on a public-key-only message. For key-based
+decryption use the usual agent, `TUMPA_PASSPHRASE`, or pinentry.
+
+`--decrypt --list-only` identifies a passphrase-encrypted message
+without requesting the passphrase and lists both recipient types
+when present. To check a single inner signature
+from GnuPG, use `--decrypt --verify-decrypt` and inspect `GOODSIG`,
+`BADSIG` or `NO_PUBKEY` on stderr or the requested `--status-fd`.
+`DECRYPTION_OKAY` alone only confirms successful decryption.
+Decryption buffers the message in memory; the OpenPGP library limits
+integrity-checked SEIPDv1 ciphertext to 1 GiB.
+
+On Unix, passphrase decryption converts CRLF to LF for OpenPGP text
+and UTF-8 literal data after any signature check. Binary data stays
+byte-for-byte intact. GnuPG's OCB format (packet tag 20) is supported
+for passphrase decryption. The public-key backend cannot currently
+decrypt that format.
+
 ### Decrypting
 
 Decrypt to stdout:
@@ -905,10 +1101,9 @@ convention as `gpg`):
 cat secret.gpg | tclig -d -
 ```
 
-`tclig` automatically determines which secret key can decrypt the
-message by inspecting the encrypted file's recipient key IDs. If your
-keystore contains the matching secret key, decryption proceeds after
-passphrase entry.
+For public-key encryption, `tclig` finds the matching secret key by
+inspecting the message's recipient key IDs. For symmetric encryption,
+it requests the message passphrase directly.
 
 Output files from decryption are created with `0600` permissions
 (owner read/write only).

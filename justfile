@@ -69,12 +69,28 @@ test-sign-verify: build
 test-keystore: build
     ./tests/test_keystore.sh
 
+# Exercise tclig against genuine GnuPG with disposable keyrings
+test-gpg-compat: build
+    ./tests/test_gpg_compat.sh
+
 # Regression test for issue #19: agent must not cache a wrong passphrase
 test-agent-cache: build
     TUMPA_PASSPHRASE="${TUMPA_PASSPHRASE}" ./tests/test_agent_no_bad_cache.sh
 
-# Run all test suites
-test-all: test test-compat test-pass test-sign-verify test-keystore test-agent-cache
+# Run all integration suites with disposable keys and no desktop agent
+test-all: test-keystore test-gpg-compat
+    #!/usr/bin/env bash
+    set -euo pipefail
+    home=$(mktemp -d)
+    trap 'rm -rf "$home"' EXIT
+    unset TUMPA_DIR GNUPGHOME GPG_AGENT_INFO
+    export HOME="$home" TUMPA_KEYSTORE="$home/keys.db"
+    export TUMPA_PASSPHRASE=testpass
+    fp=$(./tests/provision_test_key.sh)
+    [[ -n "$fp" ]]
+    for suite in tpass sign_verify tpass_compat pass agent_no_bad_cache; do
+        "./tests/test_$suite.sh" "$fp"
+    done
 
 # Build, lint, and test
 check: build lint test

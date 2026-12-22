@@ -1,11 +1,12 @@
 mod cli;
+mod streams;
 
 use std::io::{stderr, stdin, stdout, Read};
 
 use anyhow::Context;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
-use tumpa_cli::gpg;
+use tumpa_cli::{gpg, pinentry};
 
 use cli::*;
 
@@ -13,15 +14,42 @@ fn main() {
     env_logger::builder().format_timestamp_micros().init();
 
     let args = Args::parse();
-    let keystore_path = args.keystore.clone();
+    let verifying = args.verify.is_some();
+    if let Err(e) = run(args) {
+        if verifying && matches!(e.downcast_ref(), Some(libtumpa::Error::KeyNotFound(_))) {
+            std::process::exit(2);
+        }
+        eprintln!("gpg: {e:#}");
+        std::process::exit(if verifying { 1 } else { 2 });
+    }
+}
 
-    let res = match Mode::try_from(args) {
-        Ok(Mode::Sign {
+fn run(args: Args) -> anyhow::Result<()> {
+    let keystore_path = if let Some(dir) = &args.homedir {
+        pinentry::disable_agent();
+        Some(dir.join("keys.db"))
+    } else {
+        // libtumpa resolves TUMPA_KEYSTORE, then TUMPA_DIR, when the
+        // command line did not explicitly choose either path.
+        args.keystore.clone()
+    };
+    let (quiet, overwrite, status_fd) = (args.quiet, args.yes, args.status_fd);
+    let batch = args.batch || args.pinentry_mode.is_some();
+    let options = |p: streams::PassphraseArgs| -> anyhow::Result<_> {
+        Ok(gpg::symmetric::Options {
+            passphrase: p.read()?,
+            batch,
+            overwrite,
+        })
+    };
+
+    match Mode::try_from(args).map_err(anyhow::Error::msg)? {
+        Mode::Sign {
             signer_id,
             armor,
             digest_algo,
             shape,
-        }) => match shape {
+        } => match shape {
             SignShape::Detached => gpg::sign::sign(
                 stdin(),
                 stdout(),
@@ -46,89 +74,119 @@ fn main() {
                 keystore_path.as_ref(),
             ),
         },
-        Ok(Mode::Verify {
+        Mode::Verify {
             signature_file,
             input,
-        }) => {
-            let verify = |data: &mut dyn Read| {
-                gpg::verify::verify(
-                    data,
-                    stdout(),
-                    stderr(),
-                    &signature_file,
-                    keystore_path.as_ref(),
-                )
-            };
-            let result = match input {
-                Some(path) => std::fs::File::open(&path)
-                    .with_context(|| format!("Failed to open signed data {}", path.display()))
-                    .and_then(|mut file| verify(&mut file)),
-                None => verify(&mut stdin()),
-            };
-            match result {
-                // NO_PUBKEY is already on the status stream. Preserve Git's
-                // quiet stderr while failing for callers that check only $?.
-                Err(e) if matches!(e.downcast_ref(), Some(libtumpa::Error::KeyNotFound(_))) => {
-                    std::process::exit(2)
-                }
-                other => other,
-            }
+        } => {
+            let data: Box<dyn Read> =
+                if let Some(path) = input {
+                    Box::new(std::fs::File::open(&path).with_context(|| {
+                        format!("Failed to open signed data {}", path.display())
+                    })?)
+                } else {
+                    Box::new(stdin())
+                };
+            gpg::verify::verify(
+                data,
+                stdout(),
+                stderr(),
+                &signature_file,
+                keystore_path.as_ref(),
+            )
         }
-        Ok(Mode::Encrypt {
+        Mode::Encrypt {
             recipients,
             output,
             input,
             armor,
             signer_id,
-        }) => gpg::encrypt::encrypt(
+        } => gpg::encrypt::encrypt_with_status(
             input.as_ref(),
             &output,
             &recipients,
             armor,
             signer_id.as_deref(),
             keystore_path.as_ref(),
+            streams::status(status_fd.or(Some(2)))?,
         ),
-        Ok(Mode::Decrypt {
+        Mode::Symmetric {
+            input,
+            output,
+            armor,
+            passphrase,
+        } => gpg::symmetric::encrypt(
+            &input,
+            output.as_deref(),
+            armor,
+            options(passphrase)?,
+            streams::status(status_fd)?,
+        ),
+        Mode::Decrypt {
             input,
             output,
             verify,
-        }) => {
-            if verify {
-                gpg::decrypt::decrypt_and_verify(
-                    &input,
-                    output.as_ref(),
-                    keystore_path.as_ref(),
-                    stderr(),
-                )
-            } else {
-                gpg::decrypt::decrypt(&input, output.as_ref(), keystore_path.as_ref())
-            }
+            passphrase,
+        } => gpg::decrypt::decrypt_with_options(
+            &input,
+            output.as_ref(),
+            keystore_path.as_ref(),
+            verify,
+            options(passphrase)?,
+            streams::status(status_fd.or(verify.then_some(2)))?,
+        ),
+        Mode::DecryptListOnly { input } => {
+            gpg::decrypt::list_recipients(&input, streams::status(status_fd)?)
         }
-        Ok(Mode::DecryptListOnly { input }) => {
-            gpg::decrypt::decrypt_list_only(&input, keystore_path.as_ref())
+        Mode::Import { paths } => gpg::keys::import(
+            &paths,
+            keystore_path.as_ref(),
+            quiet,
+            streams::status(status_fd)?,
+        ),
+        Mode::ShowKeys { paths, listing } => {
+            gpg::keys::show_keys(&paths, listing, streams::status(status_fd)?)
         }
-        Ok(Mode::ListKeysColon { key_ids }) => {
-            gpg::keys::list_keys_colon(&key_ids, keystore_path.as_ref())
-        }
-        Ok(Mode::ListSecretKeysColon) => gpg::keys::list_secret_keys_colon(keystore_path.as_ref()),
-        Ok(Mode::ListConfig) => gpg::keys::list_config(),
-        Ok(Mode::Completions { shell }) => {
+        Mode::Export {
+            key_ids,
+            output,
+            armor,
+        } => gpg::keys::export(
+            &key_ids,
+            keystore_path.as_ref(),
+            armor,
+            &output,
+            overwrite,
+            quiet,
+            streams::status(status_fd)?,
+        ),
+        Mode::Dearmor { input, output } => gpg::armor::dearmor(
+            &input,
+            output.as_deref(),
+            overwrite,
+            streams::status(status_fd)?,
+        ),
+        Mode::ListKeys {
+            key_ids,
+            secret,
+            fingerprints,
+            with_colons,
+        } => gpg::keys::list_keys(
+            &key_ids,
+            secret,
+            fingerprints,
+            with_colons,
+            keystore_path.as_ref(),
+            streams::status(status_fd)?,
+        ),
+        Mode::ListConfig => gpg::keys::list_config(),
+        Mode::Completions { shell } => {
             generate(shell, &mut Args::command(), "tclig", &mut stdout());
             Ok(())
         }
-        Ok(Mode::None) => {
+        Mode::None => {
             print_help();
             Ok(())
         }
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    if let Err(e) = res {
-        eprintln!("Error: {e}");
-        std::process::exit(1);
     }
 }
 
@@ -162,8 +220,9 @@ To use with pass (password-store):
   $ ln -s {exe} ~/bin/gpg2
   $ pass init <FINGERPRINT>
 
-Keys are stored in ~/.tumpa/keys.db (managed by the tumpa desktop app
-or `tcli import`). Hardware OpenPGP cards are tried first, then
-software keys from the keystore."
+Keys are stored in ~/.tumpa/keys.db by default. Use --homedir DIR
+for an isolated DIR/keys.db. Hardware OpenPGP cards are tried before
+software keys. See --help for key import, public export, fingerprints,
+dearmoring and passphrase encryption."
     );
 }

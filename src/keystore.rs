@@ -1,17 +1,117 @@
-use std::io::{self, Read, Write};
+mod keyring;
+
+use keyring::read_keyring;
+pub(crate) use keyring::KeyInput;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use pgp::composed::PublicOrSecret;
+use anyhow::{ensure, Context, Result};
+use libtumpa::verify::sanitize_uid_for_status;
+use pgp::composed::{PublicOrSecret, SignedPublicKey};
 use pgp::ser::Serialize;
+use pgp::types::{KeyDetails, KeyVersion, S2kParams, SecretParams, StringToKey, Tag};
+use wecanencrypt::KeyStore;
+use zeroize::Zeroizing;
 
+use crate::cli::is_stdio;
+use crate::gpg::{armor, io::read_input, primary_uid};
 use crate::store;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    Imported,
+    Updated(KeyCounts),
+    Unchanged,
+}
+
+/// Components added to an existing certificate. GnuPG reports public
+/// changes separately from the addition of corresponding secret packets.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct KeyCounts {
+    pub uids: usize,
+    pub subkeys: usize,
+    pub signatures: usize,
+    pub revocations: usize,
+    pub secrets: usize,
+}
+
+impl KeyCounts {
+    fn from_key(key: &PublicOrSecret) -> Self {
+        let (details, public, secret) = match key {
+            PublicOrSecret::Public(k) => (&k.details, &k.public_subkeys, &[][..]),
+            PublicOrSecret::Secret(k) => {
+                (&k.details, &k.public_subkeys, k.secret_subkeys.as_slice())
+            }
+        };
+        let signatures = details.direct_signatures.len()
+            + details
+                .users
+                .iter()
+                .map(|u| u.signatures.len())
+                .sum::<usize>()
+            + details
+                .user_attributes
+                .iter()
+                .map(|u| u.signatures.len())
+                .sum::<usize>()
+            + public.iter().map(|s| s.signatures.len()).sum::<usize>()
+            + secret.iter().map(|s| s.signatures.len()).sum::<usize>();
+        Self {
+            uids: details.users.len() + details.user_attributes.len(),
+            subkeys: public.len() + secret.len(),
+            signatures,
+            revocations: details.revocation_signatures.len(),
+            secrets: secret_count(key),
+        }
+    }
+
+    fn additions_since(&self, before: Self) -> Self {
+        Self {
+            uids: self.uids.saturating_sub(before.uids),
+            subkeys: self.subkeys.saturating_sub(before.subkeys),
+            signatures: self.signatures.saturating_sub(before.signatures),
+            revocations: self.revocations.saturating_sub(before.revocations),
+            secrets: self.secrets.saturating_sub(before.secrets),
+        }
+    }
+}
+
+pub(crate) struct ImportedKey {
+    pub fingerprint: String,
+    pub key_id: String,
+    pub uid: String,
+    pub change: Change,
+    pub secret: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct KeyReadErrors {
+    pub failed: usize,
+    /// Readable inputs that did not yield any keys. A missing file is a
+    /// separate I/O failure and does not produce GnuPG's NODATA record.
+    pub no_data: usize,
+}
+
+impl KeyReadErrors {
+    pub fn check(&self, action: &str) -> Result<()> {
+        ensure!(self.failed == 0, "{} {action}(s) failed", self.failed);
+        Ok(())
+    }
+
+    fn failure(&mut self, path: &Path, err: anyhow::Error) {
+        eprintln!(
+            "Failed to process key from {path:?}: {}",
+            sanitize_uid_for_status(&format!("{err:#}"))
+        );
+        self.failed += 1;
+    }
+}
 
 /// Import keys from files, directories, or stdin.
 ///
 /// A path of `-` (or no paths at all) means read an OpenPGP keyring from
-/// stdin. This makes `gpg --export | tcli --import -` and
-/// `tcli --import <(gpg --export)` both work: the former via explicit
+/// stdin. This makes `gpg --export | tcli import -` and
+/// `tcli import <(gpg --export)` both work: the former via explicit
 /// stdin, the latter via the `/dev/fd/N` path created by process
 /// substitution. Each stream may contain multiple keys concatenated
 /// (the default `gpg --export` shape) and every key in the stream is
@@ -21,102 +121,85 @@ pub fn cmd_import(
     recursive: bool,
     keystore_path: Option<&PathBuf>,
 ) -> Result<()> {
-    log::debug!(
-        "cmd_import: paths={} recursive={} keystore_path={:?}",
-        paths.len(),
-        recursive,
-        keystore_path,
-    );
-    let keystore = store::open_keystore(keystore_path)?;
-
-    let mut imported = 0u32;
-    let mut updated = 0u32;
-    let mut failed = 0u32;
-
-    if paths.is_empty() {
-        import_stdin(&keystore, &mut imported, &mut updated, &mut failed);
-    } else {
-        for path in paths {
-            if is_stdin_path(path) {
-                import_stdin(&keystore, &mut imported, &mut updated, &mut failed);
-                continue;
+    let (keys, errors) = import_keys(paths, Some(recursive), keystore_path)?;
+    let mut imported = 0;
+    for key in &keys {
+        let fp = &key.fingerprint;
+        let uid = &key.uid;
+        match key.change {
+            Change::Imported => {
+                println!("Imported {fp} ({uid})");
+                imported += 1;
             }
-            log::debug!(
-                "cmd_import: processing {:?} (is_dir={})",
-                path,
-                path.is_dir()
-            );
-            if path.is_dir() {
-                import_dir(
-                    &keystore,
-                    path,
-                    recursive,
-                    &mut imported,
-                    &mut updated,
-                    &mut failed,
-                )?;
-            } else {
-                import_file(&keystore, path, &mut imported, &mut updated, &mut failed);
-            }
+            Change::Updated(_) => println!("Updated {fp} ({uid}) — merged new key data"),
+            Change::Unchanged => println!("Unchanged {fp} ({uid}) — no new data"),
         }
     }
-
-    log::debug!(
-        "cmd_import: done imported={} updated={} failed={}",
-        imported,
-        updated,
-        failed,
-    );
     println!(
         "Imported {} new, {} updated, {} failed.",
-        imported, updated, failed
+        imported,
+        keys.len() - imported,
+        errors.failed
     );
-    Ok(())
+    errors.check("import")
 }
 
-fn is_stdin_path(path: &Path) -> bool {
-    path.as_os_str() == "-"
+pub(crate) fn import_keys(
+    paths: &[PathBuf],
+    recursive: Option<bool>,
+    keystore_path: Option<&PathBuf>,
+) -> Result<(Vec<ImportedKey>, KeyReadErrors)> {
+    let keystore = store::open_keystore(keystore_path)?;
+    let mut keys = Vec::new();
+    let errors = read_keys(paths, recursive, |key| {
+        keys.push(import_one_key(&keystore, key.for_import(&keystore)?)?);
+        Ok(())
+    });
+    Ok((keys, errors))
 }
 
-fn import_stdin(
-    keystore: &wecanencrypt::KeyStore,
-    imported: &mut u32,
-    updated: &mut u32,
-    failed: &mut u32,
-) {
-    log::debug!("import_stdin: reading keyring from stdin");
-    let mut data = Vec::new();
-    if let Err(e) = io::stdin().read_to_end(&mut data) {
-        log::error!("import_stdin: read failed: {:#}", e);
-        eprintln!("Failed to read from stdin: {:#}", e);
-        *failed += 1;
-        return;
+/// Only tcli accepts directories. Continue after a bad file, armor block or
+/// certificate so the caller can process the remaining keys before failing.
+pub(crate) fn read_keys(
+    paths: &[PathBuf],
+    recursive: Option<bool>,
+    mut process: impl FnMut(KeyInput) -> Result<()>,
+) -> KeyReadErrors {
+    let mut errors = KeyReadErrors::default();
+    if paths.is_empty() {
+        read_file(Path::new("-"), &mut process, &mut errors);
     }
-    log::debug!("import_stdin: read {} bytes", data.len());
-    import_blob(keystore, &data, "<stdin>", imported, updated, failed);
+    for path in paths {
+        if let Some(recurse) = recursive.filter(|_| !is_stdio(path) && path.is_dir()) {
+            if let Err(e) = read_dir(path, recurse, &mut process, &mut errors) {
+                errors.failure(path, e);
+            }
+        } else {
+            read_file(path, &mut process, &mut errors);
+        }
+    }
+    errors
 }
 
-fn import_dir(
-    keystore: &wecanencrypt::KeyStore,
+fn read_dir(
     dir: &Path,
     recursive: bool,
-    imported: &mut u32,
-    updated: &mut u32,
-    failed: &mut u32,
+    process: &mut impl FnMut(KeyInput) -> Result<()>,
+    errors: &mut KeyReadErrors,
 ) -> Result<()> {
-    log::debug!("import_dir: scanning {:?} recursive={}", dir, recursive);
+    log::debug!("read_dir: scanning {:?} recursive={}", dir, recursive);
     let entries = std::fs::read_dir(dir).context(format!("Failed to read directory {:?}", dir))?;
 
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_dir() && recursive {
-            import_dir(keystore, &path, recursive, imported, updated, failed)?;
+        if recursive && entry.file_type()?.is_dir() {
+            read_dir(&path, recursive, process, errors)?;
         } else if path.is_file() && is_key_file(&path) {
-            import_file(keystore, &path, imported, updated, failed);
+            read_file(&path, process, errors);
         } else {
-            log::trace!("import_dir: skipping {:?}", path);
+            log::trace!("read_dir: skipping {:?}", path);
         }
     }
 
@@ -130,211 +213,230 @@ fn is_key_file(path: &Path) -> bool {
     )
 }
 
-fn import_file(
-    keystore: &wecanencrypt::KeyStore,
+fn read_file(
     path: &Path,
-    imported: &mut u32,
-    updated: &mut u32,
-    failed: &mut u32,
+    process: &mut impl FnMut(KeyInput) -> Result<()>,
+    errors: &mut KeyReadErrors,
 ) {
-    log::debug!("import_file: {:?}", path);
-    let data = match std::fs::read(path) {
-        Ok(d) => d,
-        Err(e) => {
-            log::error!("import_file: read failed for {:?}: {:#}", path, e);
-            eprintln!("Failed to read {:?}: {:#}", path, e);
-            *failed += 1;
-            return;
-        }
+    let data = match read_input(path) {
+        Ok(data) => data,
+        Err(e) => return errors.failure(path, e),
     };
-    log::debug!("import_file: read {} bytes from {:?}", data.len(), path);
-
-    let label = path.display().to_string();
-    import_blob(keystore, &data, &label, imported, updated, failed);
+    let mut found = false;
+    let result = read_stream(&data, |key| match key.and_then(&mut *process) {
+        Ok(()) => found = true,
+        Err(e) => errors.failure(path, e),
+    });
+    if let Err(e) = result {
+        errors.failure(path, e);
+    }
+    if !found {
+        errors.no_data += 1;
+    }
 }
 
-/// Parse a blob that may contain one or many OpenPGP keys (public,
-/// secret, or mixed, armored or binary) and import each key
-/// individually. `gpg --export` produces a concatenated stream of all
-/// exported keys; iterating with `PublicOrSecret::from_reader_many`
-/// imports every key in the stream instead of silently stopping at
-/// the first one.
-fn import_blob(
-    keystore: &wecanencrypt::KeyStore,
-    data: &[u8],
-    source_label: &str,
-    imported: &mut u32,
-    updated: &mut u32,
-    failed: &mut u32,
-) {
-    let cursor = io::Cursor::new(data);
-    let iter = match PublicOrSecret::from_reader_many(cursor) {
-        Ok((iter, _headers)) => iter,
-        Err(e) => {
-            log::error!(
-                "import_blob: parse_many failed for {}: {:#}",
-                source_label,
-                e
-            );
-            eprintln!("Failed to parse keys from {}: {:#}", source_label, e);
-            *failed += 1;
-            return;
+fn read_stream(data: &[u8], mut visit: impl FnMut(Result<KeyInput>)) -> Result<()> {
+    if armor::is_binary(data) {
+        return read_keyring(data, &mut visit);
+    }
+    for block in armor::blocks(data)? {
+        let mut decoded = Zeroizing::new(Vec::new());
+        if let Err(e) = armor::decode_into(block, &mut decoded, true)
+            .and_then(|()| read_keyring(&decoded, &mut visit))
+        {
+            visit(Err(e));
         }
-    };
+    }
+    Ok(())
+}
 
-    let mut any_key = false;
-    for key_result in iter {
-        any_key = true;
-        let key = match key_result {
-            Ok(k) => k,
-            Err(e) => {
-                log::error!("import_blob: key parse failed in {}: {:#}", source_label, e);
-                eprintln!("Failed to parse a key from {}: {:#}", source_label, e);
-                *failed += 1;
-                continue;
-            }
-        };
-
-        let mut key_bytes = Vec::new();
-        if let Err(e) = key.to_writer(&mut key_bytes) {
-            log::error!("import_blob: serialize failed in {}: {:#}", source_label, e);
-            eprintln!("Failed to re-serialize key from {}: {:#}", source_label, e);
-            *failed += 1;
-            continue;
-        }
-
-        import_one_key(
-            keystore,
-            &key_bytes,
-            source_label,
-            imported,
-            updated,
-            failed,
+/// Check the bindings before indexing identities or merging an update.
+/// A UID can also carry other people's certifications. Requiring every
+/// signature to verify with the primary would reject those certificates.
+pub(crate) fn checked_public_key(key: PublicOrSecret) -> Result<SignedPublicKey> {
+    let key = into_public(key);
+    let primary = &key.primary_key;
+    let details = &key.details;
+    if primary.version() == KeyVersion::V6
+        || (details.users.is_empty() && details.user_attributes.is_empty())
+    {
+        ensure!(
+            details
+                .direct_signatures
+                .iter()
+                .chain(&details.revocation_signatures)
+                .any(|sig| sig.verify_key(primary).is_ok()),
+            "Missing or invalid primary key signature"
         );
     }
-
-    if !any_key {
-        log::debug!("import_blob: no keys found in {}", source_label);
-        eprintln!("No OpenPGP keys found in {}", source_label);
-        *failed += 1;
+    for user in &details.users {
+        ensure!(
+            user.signatures.iter().any(|sig| sig
+                .verify_certification(primary, Tag::UserId, &user.id)
+                .is_ok()),
+            "Missing or invalid user ID self-signature"
+        );
     }
+    for attr in &details.user_attributes {
+        ensure!(
+            attr.signatures.iter().any(|sig| sig
+                .verify_certification(primary, Tag::UserAttribute, &attr.attr)
+                .is_ok()),
+            "Missing or invalid user attribute self-signature"
+        );
+    }
+    for subkey in &key.public_subkeys {
+        subkey
+            .verify_bindings(primary)
+            .context("Invalid subkey binding")?;
+    }
+    Ok(key)
 }
 
-fn import_one_key(
-    keystore: &wecanencrypt::KeyStore,
-    data: &[u8],
-    source_label: &str,
-    imported: &mut u32,
-    updated: &mut u32,
-    failed: &mut u32,
-) {
-    // If the key already exists, merge new signatures into the stored key
-    match wecanencrypt::parse_key_bytes(data, false) {
-        Ok(key_info) => {
-            log::debug!(
-                "import_one_key: parsed from {} fp={} secret={} uids={} subkeys={}",
-                source_label,
-                key_info.fingerprint,
-                key_info.is_secret,
-                key_info.user_ids.len(),
-                key_info.subkeys.len(),
-            );
-            let already_present = match keystore.contains(&key_info.fingerprint) {
-                Ok(b) => {
-                    log::debug!("import_one_key: contains({})={}", key_info.fingerprint, b);
-                    b
-                }
-                Err(e) => {
-                    log::error!(
-                        "import_one_key: contains({}) failed: {:#}",
-                        key_info.fingerprint,
-                        e,
-                    );
-                    false
-                }
-            };
-            if already_present {
-                let uid = key_info
-                    .user_ids
-                    .first()
-                    .map(|u| u.value.as_str())
-                    .unwrap_or("");
-                match merge_and_reimport(keystore, &key_info.fingerprint, data) {
-                    Ok(true) => {
-                        log::info!(
-                            "import_one_key: merged fp={} (changed)",
-                            key_info.fingerprint
-                        );
-                        println!(
-                            "Updated {} ({}) — merged new signatures",
-                            key_info.fingerprint, uid
-                        );
-                        *updated += 1;
-                    }
-                    Ok(false) => {
-                        log::info!(
-                            "import_one_key: merged fp={} (no change)",
-                            key_info.fingerprint
-                        );
-                        println!("Unchanged {} ({}) — no new data", key_info.fingerprint, uid);
-                        *updated += 1;
-                    }
-                    Err(e) => {
-                        log::error!("import_one_key: merge failed for {}: {:#}", source_label, e);
-                        eprintln!("Failed to merge key from {}: {:#}", source_label, e);
-                        *failed += 1;
-                    }
-                }
-                return;
+fn import_one_key(keystore: &KeyStore, key: PublicOrSecret) -> Result<ImportedKey> {
+    let secret = secret_count(&key) > 0;
+    let data = Zeroizing::new(key.to_bytes()?);
+    checked_public_key(key)?;
+    let info = wecanencrypt::parse_key_bytes(&data, false)?;
+    let fp = &info.fingerprint;
+    let present = keystore.contains(fp)?;
+    let change = if present {
+        match merge_and_reimport(keystore, fp, &data)? {
+            Some(added) => Change::Updated(added),
+            None => Change::Unchanged,
+        }
+    } else {
+        keystore.import_key(&data)?;
+        Change::Imported
+    };
+    Ok(ImportedKey {
+        uid: sanitize_uid_for_status(primary_uid(&info)),
+        fingerprint: info.fingerprint,
+        key_id: info.key_id,
+        change,
+        secret,
+    })
+}
+
+/// GnuPG's --export-secret-subkeys leaves a GNU dummy (mode 1)
+/// in place of unavailable material. Mode 2 denotes a card reference.
+fn is_gnu_stub(params: &SecretParams) -> bool {
+    let SecretParams::Encrypted(params) = params else {
+        return false;
+    };
+    let s2k = match params.string_to_key_params() {
+        S2kParams::Cfb { s2k, .. } | S2kParams::MalleableCfb { s2k, .. } => s2k,
+        _ => return false,
+    };
+    matches!(s2k, StringToKey::Private { typ: 101, unknown }
+        if matches!(unknown.as_ref(), [0, b'G', b'N', b'U', 1 | 2, ..]))
+}
+
+pub(crate) fn primary_is_stub(raw: &[u8]) -> Result<bool> {
+    Ok(
+        matches!(stored_key(raw)?, PublicOrSecret::Secret(k) if is_gnu_stub(k.primary_key.secret_params())),
+    )
+}
+
+fn secret_count(key: &PublicOrSecret) -> usize {
+    let PublicOrSecret::Secret(key) = key else {
+        return 0;
+    };
+    usize::from(!is_gnu_stub(key.primary_key.secret_params()))
+        + key
+            .secret_subkeys
+            .iter()
+            .filter(|sk| !is_gnu_stub(sk.key.secret_params()))
+            .count()
+}
+
+/// wecanencrypt retains the destination secret packets on a fingerprint
+/// match. After its merge, fill only missing secrets, preserving all the
+/// merged signatures and any real secret material already on disk.
+fn restore_stubs(merged: &mut PublicOrSecret, incoming: &[u8]) -> Result<bool> {
+    let PublicOrSecret::Secret(key) = merged else {
+        return Ok(false);
+    };
+    if !is_gnu_stub(key.primary_key.secret_params())
+        && !key
+            .secret_subkeys
+            .iter()
+            .any(|sk| is_gnu_stub(sk.key.secret_params()))
+    {
+        return Ok(false);
+    }
+    let PublicOrSecret::Secret(update) = stored_key(incoming)? else {
+        return Ok(false);
+    };
+    ensure!(
+        key.primary_key.fingerprint() == update.primary_key.fingerprint(),
+        "Mismatched primary key"
+    );
+    let mut changed = false;
+    if is_gnu_stub(key.primary_key.secret_params())
+        && !is_gnu_stub(update.primary_key.secret_params())
+    {
+        key.primary_key = update.primary_key;
+        changed = true;
+    }
+    for sub in &mut key.secret_subkeys {
+        if is_gnu_stub(sub.key.secret_params()) {
+            if let Some(real) = update.secret_subkeys.iter().find(|sk| {
+                sk.key.fingerprint() == sub.key.fingerprint()
+                    && !is_gnu_stub(sk.key.secret_params())
+            }) {
+                sub.key = real.key.clone();
+                changed = true;
             }
         }
-        Err(e) => {
-            log::debug!(
-                "import_one_key: parse_key_bytes failed for {}: {:#} (falling through to raw import)",
-                source_label,
-                e,
-            );
-        }
     }
-
-    match keystore.import_key(data) {
-        Ok(fp) => {
-            let info = keystore.get_key_info(&fp).ok();
-            let uid = info
-                .and_then(|i| i.user_ids.first().map(|u| u.value.clone()))
-                .unwrap_or_default();
-            log::info!("import_one_key: imported fp={}", fp);
-            println!("Imported {} ({})", fp, uid);
-            *imported += 1;
-        }
-        Err(e) => {
-            log::error!(
-                "import_one_key: import_key failed for {}: {:#}",
-                source_label,
-                e
-            );
-            eprintln!("Failed to import key from {}: {:#}", source_label, e);
-            *failed += 1;
-        }
-    }
+    Ok(changed)
 }
 
 /// Merge new key data into an existing keystore entry.
-/// Returns Ok(true) if the merge produced changes, Ok(false) if identical.
 fn merge_and_reimport(
     keystore: &wecanencrypt::KeyStore,
     fingerprint: &str,
     new_data: &[u8],
-) -> Result<bool> {
-    let existing = keystore.export_key(fingerprint)?;
-    let merged = wecanencrypt::merge_keys(&existing, new_data).context("Key merge failed")?;
-
-    // Re-import the merged key (INSERT OR REPLACE updates the row)
+) -> Result<Option<KeyCounts>> {
+    let existing = Zeroizing::new(keystore.export_key(fingerprint)?);
+    let mut merged = wecanencrypt::merge_keys(&existing, new_data).context("Key merge failed")?;
+    let mut key = stored_key(&merged)?;
+    if restore_stubs(&mut key, new_data)? {
+        merged = Zeroizing::new(key.to_bytes()?);
+    }
+    if existing == merged {
+        return Ok(None);
+    }
+    let added =
+        KeyCounts::from_key(&key).additions_since(KeyCounts::from_key(&stored_key(&existing)?));
     keystore.import_key(&merged)?;
-    Ok(existing != *merged)
+    Ok(Some(added))
 }
 
-/// Export a key from the keystore.
+fn stored_key(raw: &[u8]) -> Result<PublicOrSecret> {
+    let (mut keys, _) = PublicOrSecret::from_reader_many(raw)?;
+    let key = keys.next().context("No OpenPGP key in keystore entry")??;
+    ensure!(keys.next().is_none(), "Multiple keys in one keystore entry");
+    Ok(key)
+}
+
+/// Never pass the raw keystore blob to a public export writer: it can
+/// contain both a secret primary key and secret subkeys.
+pub(crate) fn public_key(raw: Vec<u8>) -> Result<SignedPublicKey> {
+    let raw = Zeroizing::new(raw);
+    Ok(into_public(stored_key(&raw)?))
+}
+
+fn into_public(key: PublicOrSecret) -> SignedPublicKey {
+    match key {
+        PublicOrSecret::Public(key) => key,
+        PublicOrSecret::Secret(key) => key.to_public_key(),
+    }
+}
+
+/// Export a public certificate. libtumpa's signer lookup only recognizes
+/// v4 fingerprints. The keystore indexes both v4 and v6 fingerprints.
 pub fn cmd_export(
     key_id: &str,
     binary: bool,
@@ -342,43 +444,34 @@ pub fn cmd_export(
     keystore_path: Option<&PathBuf>,
 ) -> Result<()> {
     let keystore = store::open_keystore(keystore_path)?;
-    let (_key_data, key_info) = store::resolve_signer(&keystore, key_id)?;
-
-    if binary {
-        // Parse the stored key and re-serialize as binary OpenPGP packets
-        use pgp::composed::Deserializable;
-        use pgp::ser::Serialize;
-        let raw = keystore.export_key(&key_info.fingerprint)?;
-        let cursor = std::io::Cursor::new(&raw);
-        let data = if let Ok((pk, _)) = pgp::composed::SignedPublicKey::from_armor_single(cursor) {
-            let mut buf = Vec::new();
-            pk.to_writer(&mut buf)
-                .context("Failed to serialize as binary")?;
-            buf
+    let id = key_id
+        .strip_prefix("0x")
+        .or_else(|| key_id.strip_prefix("0X"))
+        .unwrap_or(key_id);
+    let raw = if matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let fp = id.to_ascii_uppercase();
+        if keystore.contains(&fp)? {
+            keystore.export_key(&fp)?
         } else {
-            raw // Already binary
-        };
-        match output {
-            Some(path) => {
-                std::fs::write(path, &data)?;
-                eprintln!("Exported {} to {:?}", key_info.fingerprint, path);
-            }
-            None => {
-                io::stdout().write_all(&data)?;
-            }
+            keystore
+                .find_by_subkey_fingerprint(&fp)?
+                .with_context(|| format!("key not found: {key_id}"))?
         }
     } else {
-        // Default: armored
-        let armored = keystore.export_key_armored(&key_info.fingerprint)?;
-        match output {
-            Some(path) => {
-                std::fs::write(path, &armored)?;
-                eprintln!("Exported {} to {:?}", key_info.fingerprint, path);
-            }
-            None => {
-                print!("{}", armored);
-            }
-        }
+        store::resolve_signer(&keystore, key_id)?.0
+    };
+    let key = public_key(raw)?;
+    let data = if binary {
+        key.to_bytes()?
+    } else {
+        key.to_armored_bytes(Default::default())?
+    };
+    if let Some(path) = output.filter(|p| !is_stdio(p)) {
+        std::fs::write(path, &data)?;
+        let fp = hex::encode_upper(key.fingerprint().as_bytes());
+        eprintln!("Exported {fp} to {path:?}");
+    } else {
+        io::stdout().write_all(&data)?;
     }
 
     Ok(())
@@ -546,11 +639,11 @@ pub fn cmd_fetch(email: &str, dry_run: bool, keystore_path: Option<&PathBuf>) ->
 
     if already_exists {
         match merge_and_reimport(&keystore, &key_info.fingerprint, &key_data) {
-            Ok(true) => println!(
+            Ok(Some(_)) => println!(
                 "Updated {} ({}) — merged new signatures",
                 key_info.fingerprint, uid
             ),
-            Ok(false) => println!("Unchanged {} ({}) — no new data", key_info.fingerprint, uid),
+            Ok(None) => println!("Unchanged {} ({}) — no new data", key_info.fingerprint, uid),
             Err(e) => anyhow::bail!("Merge failed: {}", e),
         }
     } else {

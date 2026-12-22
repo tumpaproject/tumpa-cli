@@ -5,7 +5,7 @@
 # Prerequisites:
 #   - tcli built (cargo build)
 #   - Test key files in tests/keys/
-#   - An existing key in ~/.tumpa/keys.db (for search tests)
+#   - Network access for the WKD checks
 #
 # Usage:
 #   ./tests/test_keystore.sh
@@ -22,6 +22,13 @@ if [[ ! -x "$TCLI" ]]; then
     echo "Run 'cargo build' first."
     exit 1
 fi
+
+# Importing the fixture directory also imports a secret key. Keep it
+# out of both the user's keystore and the signing suites' test keystore.
+TEST_DIR=$(mktemp -d)
+trap 'rm -rf "$TEST_DIR"' EXIT
+export HOME="$TEST_DIR" TUMPA_KEYSTORE="$TEST_DIR/single.db"
+unset TUMPA_DIR TUMPA_PASSPHRASE
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -60,14 +67,13 @@ test_output_not_contains() {
     local expected="$2"
     shift 2
     echo -n "  $name ... "
-    local actual
-    actual=$("$@" 2>&1) || true
-    if echo "$actual" | grep -q "$expected"; then
-        echo "FAIL (unexpected '$expected' in output)"
-        FAIL_COUNT=$((FAIL_COUNT + 1))
-    else
+    # Binary exports can contain NULs, which a shell variable drops.
+    if "$@" > "$TEST_DIR/output" 2>&1 && ! grep -aq "$expected" "$TEST_DIR/output"; then
         echo "OK"
         PASS_COUNT=$((PASS_COUNT + 1))
+    else
+        echo "FAIL (command failed or unexpected '$expected' in output)"
+        FAIL_COUNT=$((FAIL_COUNT + 1))
     fi
 }
 
@@ -76,15 +82,6 @@ FP_PUBLIC="F4F388BBB194925AE301F844C52B42177857DD79"       # public.asc - test u
 FP_HELLOPUBLIC="F51C310E02DC1B7771E176D8A1C5C364EB5B9A20"  # hellopublic.asc - Test User2 <random@example.com>
 FP_CV25519="5286C32E7C71E14C4C82F9AE0B207108925CB162"      # cv25519.pub - Good Person2 <gp2@example.com>
 FP_NISTP384="4050DD42CAC3C77A44D79962FD7E0629AB6F9641"     # nistp384.pub - Rusty Python <nistp384@example.com>
-
-# Clean up any leftover test keys
-cleanup_test_keys() {
-    for fp in "$FP_PUBLIC" "$FP_HELLOPUBLIC" "$FP_CV25519" "$FP_NISTP384"; do
-        "$TCLI" delete "$fp" -f 2>/dev/null || true
-    done
-}
-
-cleanup_test_keys
 
 echo ""
 echo "=== tcli key management tests ==="
@@ -95,7 +92,7 @@ echo "[1] Import"
 # ----------------------------------------------------------
 
 run_test "import single file" "$TCLI" import "$KEYS_DIR/public.asc"
-test_output_contains "import reports count" "Imported 1" "$TCLI" import "$KEYS_DIR/hellopublic.asc"
+test_output_contains "import reports count" "Imported 1 new, 0 updated, 0 failed" "$TCLI" import "$KEYS_DIR/hellopublic.asc"
 
 # Import same file again — merge is idempotent, so a byte-identical
 # re-import reports "Unchanged" (still counted under the updated tally).
@@ -103,12 +100,12 @@ test_output_contains "import re-import unchanged" "Unchanged $FP_PUBLIC" "$TCLI"
 test_output_contains "import re-import reports count" "0 new, 1 updated" "$TCLI" import "$KEYS_DIR/public.asc"
 
 # Import from directory
-cleanup_test_keys
-test_output_contains "import directory" "Imported 4" "$TCLI" import "$KEYS_DIR"
+export TUMPA_KEYSTORE="$TEST_DIR/directory.db"
+test_output_contains "import directory" "Imported 6 new, 0 updated, 0 failed" "$TCLI" import "$KEYS_DIR"
 
 # Import multiple files
-cleanup_test_keys
-test_output_contains "import multiple files" "Imported 2" "$TCLI" import "$KEYS_DIR/public.asc" "$KEYS_DIR/cv25519.pub"
+export TUMPA_KEYSTORE="$TEST_DIR/multiple.db"
+test_output_contains "import multiple files" "Imported 2 new, 0 updated, 0 failed" "$TCLI" import "$KEYS_DIR/public.asc" "$KEYS_DIR/cv25519.pub"
 
 echo ""
 
@@ -146,8 +143,8 @@ echo "[2b] Desc (info for a file that isn't in the keystore)"
 # the same format as --info. Verify it works without the key being
 # imported.
 
-# Drop all test keys first, then run --desc on a file.
-cleanup_test_keys
+# Run against an empty database so a lookup cannot mask a file error.
+export TUMPA_KEYSTORE="$TEST_DIR/describe.db"
 
 test_output_contains "desc shows fingerprint (armored)" \
     "$FP_PUBLIC" "$TCLI" describe "$KEYS_DIR/public.asc"
@@ -171,7 +168,7 @@ test_output_not_contains "desc does not import key" \
 
 # Missing file yields an error and non-zero exit.
 echo -n "  desc fails on missing file ... "
-if "$TCLI" describe /tmp/tcli-desc-nonexistent.asc >/dev/null 2>&1; then
+if "$TCLI" describe "$TEST_DIR/nonexistent.asc" >/dev/null 2>&1; then
     echo "FAIL (expected non-zero exit)"
     FAIL_COUNT=$((FAIL_COUNT + 1))
 else
@@ -180,7 +177,7 @@ else
 fi
 
 # Non-key file yields an error.
-NONKEY=$(mktemp)
+NONKEY="$TEST_DIR/nonkey"
 echo "not a key" > "$NONKEY"
 echo -n "  desc fails on non-key file ... "
 if "$TCLI" describe "$NONKEY" >/dev/null 2>&1; then
@@ -201,8 +198,8 @@ echo ""
 echo "[3] Export"
 # ----------------------------------------------------------
 
-EXPORT_DIR=$(mktemp -d)
-trap "rm -rf $EXPORT_DIR; cleanup_test_keys" EXIT
+EXPORT_DIR="$TEST_DIR/export"
+mkdir "$EXPORT_DIR"
 
 # Export armored (default)
 run_test "export armored to stdout" "$TCLI" export "$FP_PUBLIC"
@@ -285,8 +282,8 @@ echo "[6] Import edge cases"
 
 # Import non-existent file
 echo -n "  import non-existent file ... "
-OUTPUT=$("$TCLI" import "/tmp/nonexistent_key_file.asc" 2>&1) || true
-if echo "$OUTPUT" | grep -q "failed"; then
+if ! OUTPUT=$("$TCLI" import "$TEST_DIR/missing.asc" 2>&1) &&
+    grep -q "1 failed" <<< "$OUTPUT"; then
     echo "OK (reports failure)"
     PASS_COUNT=$((PASS_COUNT + 1))
 else
@@ -297,8 +294,8 @@ fi
 # Import non-key file
 echo -n "  import non-key file ... "
 echo "not a key" > "$EXPORT_DIR/notakey.asc"
-OUTPUT=$("$TCLI" import "$EXPORT_DIR/notakey.asc" 2>&1) || true
-if echo "$OUTPUT" | grep -q "failed\|Failed"; then
+if ! OUTPUT=$("$TCLI" import "$EXPORT_DIR/notakey.asc" 2>&1) &&
+    grep -q "1 failed" <<< "$OUTPUT"; then
     echo "OK (reports failure)"
     PASS_COUNT=$((PASS_COUNT + 1))
 else
@@ -325,10 +322,6 @@ test_output_contains "fetch dry-run shows capabilities" "sign" "$TCLI" fetch "ma
 test_output_contains "fetch dry-run shows UTC" "UTC" "$TCLI" fetch "mail@kushaldas.in" --dry-run
 
 echo ""
-
-# --- Cleanup & Summary ---
-
-cleanup_test_keys
 
 echo "=== Results: $PASS_COUNT passed, $FAIL_COUNT failed ==="
 

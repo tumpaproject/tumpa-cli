@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR 0012](0012-gnupg-compatibility.md) updates the keyring reader
+shared by import and file inspection.
+
 ## Date
 
 2026-04-17

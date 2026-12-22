@@ -369,6 +369,19 @@ tclig -e -r <FP1> -r <FP2> -o output.gpg input.txt
 
 Multiple recipients are supported. Any recipient can decrypt.
 
+For passphrase encryption, use `--symmetric` (`-c`). A named input
+produces `FILE.gpg`, or `FILE.asc` with `--armor`. With stdin, the
+default output is stdout.
+
+```sh
+tclig -c document.txt
+tclig -ac -o encrypted.asc document.txt
+tclig -d document.txt.gpg
+```
+
+See [passphrase encryption](docs/usage.md#passphrase-encryption)
+for batch input and overwrite rules.
+
 ### Decryption
 
 ```
@@ -376,12 +389,12 @@ tclig -d output.gpg             # decrypt to stdout
 tclig -d -o plaintext.txt file.gpg  # decrypt to file
 ```
 
-The secret key is auto-detected from the encrypted message.
+`tclig` detects public-key and passphrase-encrypted messages.
 Decrypted output files are created with `0600` permissions.
 
 ### Passphrase / PIN entry
 
-Both `tcli` and `tclig` acquire passphrases in this order:
+For key operations, `tcli` and `tclig` acquire passphrases in this order:
 
 1. **Agent cache** -- if `tcli agent` is running, cached passphrases
    are returned without prompting
@@ -389,9 +402,32 @@ Both `tcli` and `tclig` acquire passphrases in this order:
 3. **`pinentry` program** -- same mechanism GnuPG uses
 4. **Terminal prompt** -- fallback
 
-For card operations, the PIN is requested the same way.
+For card operations, the PIN is requested the same way. Symmetric
+messages bypass the agent cache. An explicit passphrase source such
+as `--passphrase-fd 0` takes precedence over `TUMPA_PASSPHRASE`.
 
 ### Key management
+
+`tclig` also accepts GnuPG-style key commands:
+
+```sh
+tclig --show-keys keys.asc
+tclig --import keys.asc
+tclig --fingerprint alice@example.com
+tclig --armor --export alice@example.com > alice.asc
+tclig --export > public-keys.gpg
+tclig --dearmor < alice.asc > alice.gpg
+```
+
+Both `tcli export` and `tclig --export` export **public keys only**.
+`tclig` defaults to binary output. Both import commands return a
+nonzero status if any input fails; successfully imported keys remain
+in the keystore.
+
+**Security note:** Earlier versions of `tcli export --binary` could
+include secret key packets. Treat any binary export you shared from
+a keystore containing the corresponding secret key as a potential
+key disclosure.
 
 ```
 tcli import mykey.asc                  # import from file
@@ -433,6 +469,11 @@ tcli --keystore /path/to/keys.db list
 ```
 
 Or set `TUMPA_KEYSTORE` environment variable.
+
+`tclig --homedir DIR` uses an isolated Tumpa database at `DIR/keys.db`
+and bypasses the default agent cache. It does not read GnuPG keyrings
+or configuration. To migrate keys, export them with GnuPG and import
+the result with `tclig --import`.
 
 ## Agent
 
@@ -622,10 +663,15 @@ Or run individual test suites:
 just test             # tpass integration tests (33+ tests)
 just test-compat      # tpass <-> pass cross-compatibility
 just test-pass        # tcli + pass integration
-just test-keystore    # key management (import/export/info/delete/search/fetch)
+just test-keystore    # key management
+just test-gpg-compat  # GnuPG interoperability with temporary keyrings
 ```
 
-All tests require `TUMPA_PASSPHRASE` set and a secret key in `~/.tumpa/keys.db`.
+`just test-all` creates temporary keystores and generates the signing
+key it needs. `just test-gpg-compat` also generates disposable keys.
+Set `GPG` to the genuine GnuPG binary if `gpg` invokes `tclig`.
+Running the signing and password-store suites individually requires
+a test secret key and `TUMPA_PASSPHRASE`.
 
 ## License
 

@@ -117,6 +117,10 @@ jobs:
         working-directory: tumpa-cli
         run: ./tests/test_keystore.sh
 
+      - name: Test GnuPG import, export, fingerprints, armor and symmetric encryption
+        working-directory: tumpa-cli
+        run: ./tests/test_gpg_compat.sh
+
       - name: Test git commit signing (test_git_sign.sh)
         working-directory: tumpa-cli
         run: ./tests/test_git_sign.sh

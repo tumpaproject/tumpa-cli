@@ -266,42 +266,8 @@ fn drive_assuan(
     outcome
 }
 
-#[cfg(not(windows))]
-fn read_pin_response(reader: &mut impl BufRead) -> CandidateResult {
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
-        return CandidateResult::ProtocolErr("GETPIN read failed".to_string());
-    }
-
-    if let Some(data) = line.strip_prefix("D ") {
-        let pass = Zeroizing::new(data.trim_end().to_string());
-        // Read trailing OK after data line.
-        line.clear();
-        let _ = reader.read_line(&mut line);
-        CandidateResult::Got(pass)
-    } else if let Some(rest) = line.strip_prefix("ERR ") {
-        // Pinentry distinguishes user cancellation from real errors
-        // via the GPG error code: GPG_ERR_CANCELED (=83886179) when
-        // libgcrypt's `gpg-error` is in use, or the bare `99`
-        // returned by some pinentry forks. Anything else is a real
-        // protocol/runtime failure that callers may want to surface
-        // (or fall back to the next candidate for); flattening it to
-        // `Cancelled` would suppress the diagnostic and block the
-        // tolerant-loop fallback. The first whitespace-delimited
-        // token after `ERR ` is the numeric code.
-        match parse_gpg_err_code(rest) {
-            Some(code) if is_cancel_code(code) => CandidateResult::Cancelled,
-            _ => CandidateResult::ProtocolErr(format!("pinentry error: {}", rest.trim())),
-        }
-    } else if line.starts_with("OK") {
-        // Empty input → treat as cancel.
-        CandidateResult::Cancelled
-    } else {
-        CandidateResult::ProtocolErr(format!("unexpected response: {}", line.trim()))
-    }
-}
-
-#[cfg(windows)]
+/// Assuan can split a secret across percent-escaped data frames. Preserve
+/// whitespace and require a final OK before using any part of the reply.
 fn read_pin_response(reader: &mut impl BufRead) -> CandidateResult {
     let mut secret = Zeroizing::new(Vec::new());
     let mut saw_data = false;
@@ -377,9 +343,8 @@ fn is_cancel_code(code: u32) -> bool {
 mod tests {
     use super::{assuan_escape, pinentry_candidates};
 
-    #[cfg(windows)]
     #[test]
-    fn windows_pin_response_waits_for_ok_and_preserves_input() {
+    fn pin_response_waits_for_ok_and_preserves_input() {
         use super::{read_pin_response, CandidateResult};
         let mut data = &b"S PINENTRY_LAUNCHED 1\nD  x%25%C3\nD %A9  \r\nOK\n"[..];
         match read_pin_response(&mut data) {

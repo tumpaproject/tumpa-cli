@@ -36,7 +36,7 @@ pub enum Command {
         recursive: bool,
     },
 
-    /// Export a key from the keystore (default: ASCII-armored to stdout).
+    /// Export a public key from the keystore (default: ASCII-armored to stdout).
     Export {
         /// Key fingerprint or key ID.
         #[clap(value_name = "FINGERPRINT_OR_KEYID")]

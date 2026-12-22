@@ -19,7 +19,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TCLI="$PROJECT_DIR/target/debug/tcli"
 [[ -x "$TCLI" ]] || { echo "ERROR: build tcli first (cargo build)" >&2; exit 1; }
-command -v gpg >/dev/null || { echo "ERROR: gpg not installed" >&2; exit 1; }
+gpg=${GPG:-gpg}
+if [[ $("$gpg" --version) != *"(GnuPG)"* ]]; then
+    echo "Set GPG to a genuine GnuPG executable" >&2
+    exit 1
+fi
 
 TEST_PASS="testpass"
 TEST_DIR=$(mktemp -d -t tumpa-provision-XXXXXX)
@@ -50,12 +54,12 @@ Passphrase: $TEST_PASS
 %commit
 EOF
 
-gpg --homedir "$GNUPGHOME" --batch --gen-key "$TEST_DIR/keygen.batch" 2>/dev/null
-KEY_FP=$(gpg --homedir "$GNUPGHOME" --list-keys --with-colons ci-repro@test.local \
+"$gpg" --homedir "$GNUPGHOME" --batch --gen-key "$TEST_DIR/keygen.batch" 2>/dev/null
+KEY_FP=$("$gpg" --homedir "$GNUPGHOME" --list-keys --with-colons ci-repro@test.local \
     | awk -F: '/^fpr:/ {print $10; exit}')
 [[ -n "$KEY_FP" ]] || { echo "ERROR: key generation failed" >&2; exit 1; }
 
-gpg --homedir "$GNUPGHOME" --pinentry-mode loopback --passphrase "$TEST_PASS" \
+"$gpg" --homedir "$GNUPGHOME" --pinentry-mode loopback --passphrase "$TEST_PASS" \
     --batch --yes --armor --export-secret-keys "$KEY_FP" > "$TEST_DIR/secret.asc"
 "$TCLI" import "$TEST_DIR/secret.asc" >&2
 

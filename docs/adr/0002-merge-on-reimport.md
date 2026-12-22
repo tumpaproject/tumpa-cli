@@ -4,6 +4,9 @@
 
 Accepted
 
+[ADR 0012](0012-gnupg-compatibility.md) updates the merge rules for
+GnuPG secret key placeholders and revocation certificates.
+
 ## Date
 
 2026-04-16

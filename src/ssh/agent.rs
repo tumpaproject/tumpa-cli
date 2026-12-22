@@ -511,31 +511,7 @@ impl TumpaBackend {
                 let s = &raw_sig[len / 2..];
                 let s = &s[s.len().saturating_sub(field_size)..];
 
-                use sha2::digest::generic_array::GenericArray;
-                let sig: Signature = match curve {
-                    ssh_key::EcdsaCurve::NistP256 => p256::ecdsa::Signature::from_scalars(
-                        GenericArray::clone_from_slice(r),
-                        GenericArray::clone_from_slice(s),
-                    )
-                    .map_err(AgentError::other)?
-                    .try_into()
-                    .map_err(AgentError::other)?,
-                    ssh_key::EcdsaCurve::NistP384 => p384::ecdsa::Signature::from_scalars(
-                        GenericArray::clone_from_slice(r),
-                        GenericArray::clone_from_slice(s),
-                    )
-                    .map_err(AgentError::other)?
-                    .try_into()
-                    .map_err(AgentError::other)?,
-                    ssh_key::EcdsaCurve::NistP521 => p521::ecdsa::Signature::from_scalars(
-                        GenericArray::clone_from_slice(r),
-                        GenericArray::clone_from_slice(s),
-                    )
-                    .map_err(AgentError::other)?
-                    .try_into()
-                    .map_err(AgentError::other)?,
-                };
-                Ok(sig)
+                ecdsa_signature(curve, r, s)
             }
             _ => {
                 log::error!("Unsupported key type for card signing");
@@ -595,39 +571,7 @@ impl TumpaBackend {
                     _ => return Err(AgentError::Failure),
                 };
 
-                let sig = match ssh_curve {
-                    ssh_key::EcdsaCurve::NistP256 => {
-                        use sha2::digest::generic_array::GenericArray;
-                        p256::ecdsa::Signature::from_scalars(
-                            GenericArray::clone_from_slice(&r),
-                            GenericArray::clone_from_slice(&s),
-                        )
-                        .map_err(AgentError::other)?
-                        .try_into()
-                        .map_err(AgentError::other)?
-                    }
-                    ssh_key::EcdsaCurve::NistP384 => {
-                        use sha2::digest::generic_array::GenericArray;
-                        p384::ecdsa::Signature::from_scalars(
-                            GenericArray::clone_from_slice(&r),
-                            GenericArray::clone_from_slice(&s),
-                        )
-                        .map_err(AgentError::other)?
-                        .try_into()
-                        .map_err(AgentError::other)?
-                    }
-                    ssh_key::EcdsaCurve::NistP521 => {
-                        use sha2::digest::generic_array::GenericArray;
-                        p521::ecdsa::Signature::from_scalars(
-                            GenericArray::clone_from_slice(&r),
-                            GenericArray::clone_from_slice(&s),
-                        )
-                        .map_err(AgentError::other)?
-                        .try_into()
-                        .map_err(AgentError::other)?
-                    }
-                };
-                Ok(sig)
+                ecdsa_signature(ssh_curve, &r, &s)
             }
             wecanencrypt::SshSignResult::Rsa(sig_bytes) => {
                 Signature::new(sign_data.algorithm, sig_bytes).map_err(AgentError::other)
@@ -855,6 +799,44 @@ fn prepare_sign_data(request: &SignRequest) -> Option<SignData> {
             log::error!("Unsupported key type for SSH signing");
             None
         }
+    }
+}
+
+/// RustCrypto accepts the fixed-width r || s encoding for all three curves.
+/// Check the boundary as well as the total length before joining the fields.
+fn ecdsa_signature(
+    curve: ssh_key::EcdsaCurve,
+    r: &[u8],
+    s: &[u8],
+) -> Result<Signature, AgentError> {
+    use ssh_key::EcdsaCurve;
+    if r.len() != s.len() {
+        return Err(AgentError::Failure);
+    }
+    let bytes = [r, s].concat();
+    match curve {
+        EcdsaCurve::NistP256 => p256::ecdsa::Signature::from_slice(&bytes)
+            .map_err(AgentError::other)?
+            .try_into(),
+        EcdsaCurve::NistP384 => p384::ecdsa::Signature::from_slice(&bytes)
+            .map_err(AgentError::other)?
+            .try_into(),
+        EcdsaCurve::NistP521 => p521::ecdsa::Signature::from_slice(&bytes)
+            .map_err(AgentError::other)?
+            .try_into(),
+    }
+    .map_err(AgentError::other)
+}
+
+#[test]
+fn ecdsa_signature_checks_both_scalar_widths() {
+    use ssh_key::EcdsaCurve::*;
+    for (curve, width) in [(NistP256, 32), (NistP384, 48), (NistP521, 66)] {
+        let field = vec![1; width + 1];
+        let sig = ecdsa_signature(curve, &field[..width], &field[..width]).unwrap();
+        assert_eq!(sig.algorithm(), Algorithm::Ecdsa { curve });
+        assert!(ecdsa_signature(curve, &field[..width - 1], &field).is_err());
+        assert!(ecdsa_signature(curve, &field, &field).is_err());
     }
 }
 
