@@ -256,6 +256,17 @@ certificate before it can modify an existing entry. Third-party
 certifications are preserved. Verify the fingerprint independently
 before relying on a key's claimed identity.
 
+Both commands verify primary key revocations, including a revocation
+appended after the last subkey of a binary certificate. You can also
+import a standalone revocation if the matching key is already stored.
+Only the primary key's own revocation signature is supported.
+
+GnuPG adds a safety prefix to its automatic `.rev` backup. If you
+intend to revoke that key, work on a copy and remove the leading
+colon from the `:-----BEGIN PGP PUBLIC KEY BLOCK-----` line before
+importing it. If a previous import lost a revocation, reimport the
+original revoked certificate or the revocation itself.
+
 ```sh
 tclig --import alice.asc bob.gpg
 gpg --export | tclig --import
@@ -270,19 +281,24 @@ an import can report success for one key and fail on another input.
 When a command writes key data or plaintext to stdout, use a separate
 descriptor for status records.
 
-When importing a key that already exists in the keystore, `tcli` merges
-the new data into the existing certificate instead of skipping it. This
+Both commands merge new data into an existing certificate. This
 picks up renewed expiry dates, new third-party certifications, updated
 subkey bindings, and new user IDs. If the imported data is identical to
 what's already stored, the key is reported as "Unchanged".
+
+A backup from `gpg --export-secret-subkeys` can decrypt messages
+addressed to an included decryption subkey. Import a matching full
+backup to restore the missing primary. Importing the partial backup
+again preserves the restored secret material.
 
 ```
 $ tcli import updated_key.asc
 Updated A85FF376759C994A... (Alice <alice@example.com>) — merged new key data
 ```
 
-See [ADR 0006](adr/0006-import-from-gpg-and-stdin.md) for the design
-rationale behind multi-key and stdin support.
+See [ADR 0006](adr/0006-import-from-gpg-and-stdin.md) for multi-key
+and stdin support and [ADR 0012](adr/0012-gnupg-compatibility.md)
+for revocations and secret key restoration.
 
 ### Fetching keys via WKD
 
@@ -308,6 +324,17 @@ Shows algorithm, capabilities, UIDs (primary first), subkeys with
 full fingerprints, creation and expiry timestamps.
 
 ### Inspecting a key file before importing
+
+Use `tclig --show-keys` to inspect one or more files or a keyring on
+stdin without opening a keystore. A standalone revocation needs its
+certificate for inspection.
+
+```sh
+tclig --show-keys alice.asc bob.gpg
+gpg --export | tclig --show-keys --with-colons
+```
+
+For the detailed `tcli` view, use `describe`.
 
 ```
 tcli describe mykey.asc
@@ -411,7 +438,12 @@ Colon listings include `fpr` immediately after each `pub`, `sec`,
 `sub`, and `ssb` record. Field 10 of `fpr` contains the full fingerprint.
 Key records include the key size and OpenPGP algorithm number in fields
 3 and 4. In `uid` records, `\x3a` represents a colon and `\x5c`
-represents a backslash.
+represents a backslash. Revoked identities remain visible. Field 2
+contains `r` for a revoked record, including every identity and
+subkey of a revoked primary. Field 12 of a primary record lists its
+signed key capabilities. Local availability of the corresponding
+secret key is a separate matter.
+
 For a human-readable listing, use `--fingerprint`. Repeat it to show
 subkey fingerprints as well:
 
@@ -1026,17 +1058,27 @@ line followed by the message. On Windows, use stdin or a passphrase
 file; additional Unix file descriptors are unavailable.
 
 `--symmetric` is a standalone encryption mode. Combining it with
-recipient encryption or signing is unsupported. Explicit passphrase
-options apply to symmetric messages; for key-based decryption use the
-usual agent, `TUMPA_PASSPHRASE`, or pinentry.
+recipient encryption or signing is unsupported. When decrypting a
+message with both a visible key recipient and a passphrase recipient,
+`tclig` tries the key by default. Supply `--passphrase-file`,
+`--passphrase-fd` or `--passphrase` to select the message password.
+These options fail on a public-key-only message. For key-based
+decryption use the usual agent, `TUMPA_PASSPHRASE`, or pinentry.
 
 `--decrypt --list-only` identifies a passphrase-encrypted message
-without requesting the passphrase. To check a single inner signature
+without requesting the passphrase and lists both recipient types
+when present. To check a single inner signature
 from GnuPG, use `--decrypt --verify-decrypt` and inspect `GOODSIG`,
 `BADSIG` or `NO_PUBKEY` on stderr or the requested `--status-fd`.
 `DECRYPTION_OKAY` alone only confirms successful decryption.
 Decryption buffers the message in memory; the OpenPGP library limits
 integrity-checked SEIPDv1 ciphertext to 1 GiB.
+
+On Unix, passphrase decryption converts CRLF to LF for OpenPGP text
+and UTF-8 literal data after any signature check. Binary data stays
+byte-for-byte intact. GnuPG's OCB format (packet tag 20) is supported
+for passphrase decryption. The public-key backend cannot currently
+decrypt that format.
 
 ### Decrypting
 

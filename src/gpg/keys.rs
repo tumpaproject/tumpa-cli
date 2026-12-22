@@ -7,13 +7,14 @@ use libtumpa::verify::sanitize_uid_for_status;
 use pgp::armor::{self, BlockType};
 use pgp::composed::SignedPublicKey;
 use pgp::crypto::ecc_curve::ECCCurve;
+use pgp::packet::{Signature, SignatureType};
 use pgp::ser::Serialize;
-use pgp::types::{KeyDetails, PublicParams};
+use pgp::types::{KeyDetails, KeyVersion, PublicParams, Tag};
 use rsa_pgp::traits::PublicKeyParts;
 use wecanencrypt::{KeyInfo, KeyStore, KeySummary, KeyType};
 
 use super::io::write_output;
-use crate::keystore::{checked_public_key, import_keys, public_key, read_keys, Change};
+use crate::keystore::{checked_public_key, import_keys, public_key, read_keys, Change, KeyInput};
 use crate::store;
 
 /// Keep diagnostics off stdout so a pipe carries only the requested data
@@ -320,13 +321,90 @@ fn primary_validity(is_revoked: bool, expiration_time: Option<Timestamp>) -> &'s
 
 /// GnuPG colon-format validity character for a subkey.
 ///
-/// Same rules as `primary_validity`, parameterized over the subkey's
-/// own `is_revoked` / `expiration_time` rather than the primary's.
-/// Subkey expiry is independent of primary expiry in OpenPGP, so the
-/// caller computes both and the consumer (e.g. `pass`'s `grep ^sub:`)
-/// gets per-subkey validity.
+/// A revoked primary invalidates every subkey. Expiration uses the
+/// individual subkey's timestamp.
 fn subkey_validity(is_revoked: bool, expiration_time: Option<Timestamp>) -> &'static str {
     primary_validity(is_revoked, expiration_time)
+}
+
+/// Display capabilities from the certificate, independently of the local
+/// backend's ability to use a given algorithm or unlock its secret packet.
+fn primary_capabilities(key: &KeyInfo, cert: &SignedPublicKey, colons: bool) -> String {
+    let now = Timestamp::now().as_second();
+    let live = |sig: &Signature| {
+        sig.created().is_some_and(|created| {
+            let age = now - i64::from(created.as_secs());
+            age >= 0
+                && sig
+                    .signature_expiration_time()
+                    .and_then(|d| d.as_secs())
+                    .is_none_or(|duration| age < i64::from(duration))
+        })
+    };
+    let primary = &cert.primary_key;
+    // KeyInfo and the certificate are in packet order. Only consider the
+    // latest live self-certification for each non-revoked identity.
+    let uid_signature = || {
+        cert.details
+            .users
+            .iter()
+            .zip(&key.user_ids)
+            .filter(|(_, uid)| !uid.revoked)
+            .filter_map(|(user, _)| {
+                user.signatures
+                    .iter()
+                    .filter(|sig| {
+                        sig.is_certification() && sig.typ() != Some(SignatureType::CertRevocation)
+                    })
+                    .filter(|sig| {
+                        live(sig)
+                            && sig
+                                .verify_certification(primary, Tag::UserId, &user.id)
+                                .is_ok()
+                    })
+                    .max_by_key(|sig| sig.created())
+            })
+            .max_by_key(|sig| (sig.is_primary(), sig.created()))
+    };
+    let direct = || {
+        cert.details
+            .direct_signatures
+            .iter()
+            .filter(|sig| {
+                sig.typ() == Some(SignatureType::Key)
+                    && live(sig)
+                    && sig.verify_key(primary).is_ok()
+            })
+            .max_by_key(|sig| sig.created())
+    };
+    let signature = if primary.version() == KeyVersion::V6 {
+        direct()
+    } else {
+        uid_signature().or_else(direct)
+    };
+    let Some(sig) = signature else {
+        return String::new();
+    };
+    let flags = sig.key_flags();
+    let mut caps = String::new();
+    if flags.sign() {
+        caps.push('s');
+    }
+    if flags.certify() {
+        caps.push('c');
+    }
+    if flags.encrypt_comms() || flags.encrypt_storage() {
+        // GnuPG lists encryption first in field 12, but after SC in [SCE].
+        if colons {
+            caps.insert(0, 'e');
+        } else {
+            caps.push('e');
+        }
+    }
+    if flags.authentication() {
+        caps.push('a');
+    }
+    caps
 }
 
 fn capability(kind: KeyType) -> &'static str {
@@ -406,11 +484,13 @@ fn validity_note(revoked: bool, expiration: Option<Timestamp>) -> String {
 /// Inspect the supplied certificates without opening a keystore.
 pub fn show_keys(paths: &[PathBuf], listing: KeyListing, mut status: impl Write) -> Result<()> {
     let mut out = io::stdout().lock();
-    let errors = read_keys(paths, None, |key| {
+    let errors = read_keys(paths, None, |input| {
+        let KeyInput::Certificate(key) = input else {
+            anyhow::bail!("Cannot show a standalone revocation without its certificate");
+        };
         let secret = key.is_secret();
-        let certificate = checked_public_key(key)?;
-        let mut info = wecanencrypt::parse_key_bytes(&certificate.to_bytes()?, true)?;
-        info.user_ids.sort_by_key(|uid| !uid.is_primary);
+        let certificate = checked_public_key(*key)?;
+        let info = wecanencrypt::parse_key_bytes(&certificate.to_bytes()?, true)?;
         listing.write(&mut out, &info, &certificate, secret, KeySource::File)
     });
     for _ in 0..errors.no_data {
@@ -494,7 +574,7 @@ impl KeyListing {
         let fingerprint = |fp: &str| format_fingerprint(fp, self.grouped);
         let colons = self.colons;
         let (name, bits, algo) = algorithm(&certificate.primary_key);
-        let caps = if key.can_primary_sign { "sc" } else { "c" };
+        let caps = primary_capabilities(key, certificate, colons);
         let validity = primary_validity(key.is_revoked, key.expiration_time);
         if colons {
             let expiry = key
@@ -518,10 +598,17 @@ impl KeyListing {
             )?;
             writeln!(out, "      {}", fingerprint(&key.fingerprint))?;
         }
-        for uid in key.user_ids.iter().filter(|u| !u.revoked) {
+        let mut users: Vec<_> = key.user_ids.iter().collect();
+        if matches!(source, KeySource::File) {
+            users.sort_by_key(|uid| !uid.is_primary);
+        }
+        for uid in users {
+            let revoked = key.is_revoked || uid.revoked;
             if colons {
-                writeln!(out, "uid:-::::::::{}:", sanitize_uid(&uid.value))?;
+                let validity = if revoked { "r" } else { "-" };
+                writeln!(out, "uid:{validity}::::::::{}:", sanitize_uid(&uid.value))?;
             } else {
+                let uid_validity = if revoked { "[ revoked]" } else { uid_validity };
                 writeln!(
                     out,
                     "uid           {uid_validity:10} {}",
@@ -533,8 +620,9 @@ impl KeyListing {
         for (sk, packet) in key.subkeys.iter().zip(&certificate.public_subkeys) {
             let (name, bits, algo) = algorithm(packet);
             let caps = capability(sk.key_type);
+            let revoked = key.is_revoked || sk.is_revoked;
             if colons {
-                let validity = subkey_validity(sk.is_revoked, sk.expiration_time);
+                let validity = subkey_validity(revoked, sk.expiration_time);
                 let expiry = sk
                     .expiration_time
                     .map(|t| t.as_second().to_string())
@@ -552,7 +640,7 @@ impl KeyListing {
                     "{sub}{marker}  {name} {} [{}]{}",
                     sk.creation_time.strftime("%F"),
                     caps.to_ascii_uppercase(),
-                    validity_note(sk.is_revoked, sk.expiration_time)
+                    validity_note(revoked, sk.expiration_time)
                 )?;
                 if self.subkey_fingerprints {
                     writeln!(out, "      {}", fingerprint(&sk.fingerprint))?;

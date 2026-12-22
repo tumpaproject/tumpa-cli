@@ -411,6 +411,7 @@ as `--passphrase-fd 0` takes precedence over `TUMPA_PASSPHRASE`.
 `tclig` also accepts GnuPG-style key commands:
 
 ```sh
+tclig --show-keys keys.asc
 tclig --import keys.asc
 tclig --fingerprint alice@example.com
 tclig --armor --export alice@example.com > alice.asc

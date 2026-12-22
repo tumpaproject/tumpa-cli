@@ -1,3 +1,7 @@
+mod keyring;
+
+use keyring::read_keyring;
+pub(crate) use keyring::KeyInput;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -5,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 use libtumpa::verify::sanitize_uid_for_status;
 use pgp::composed::{PublicOrSecret, SignedPublicKey};
 use pgp::ser::Serialize;
-use pgp::types::{KeyDetails, KeyVersion, Tag};
+use pgp::types::{KeyDetails, KeyVersion, S2kParams, SecretParams, StringToKey, Tag};
 use wecanencrypt::KeyStore;
 use zeroize::Zeroizing;
 
@@ -32,9 +36,8 @@ pub(crate) struct KeyCounts {
 }
 
 impl KeyCounts {
-    fn from_bytes(raw: &[u8]) -> Result<Self> {
-        let key = stored_key(raw)?;
-        let (details, public, secret) = match &key {
+    fn from_key(key: &PublicOrSecret) -> Self {
+        let (details, public, secret) = match key {
             PublicOrSecret::Public(k) => (&k.details, &k.public_subkeys, &[][..]),
             PublicOrSecret::Secret(k) => {
                 (&k.details, &k.public_subkeys, k.secret_subkeys.as_slice())
@@ -53,13 +56,13 @@ impl KeyCounts {
                 .sum::<usize>()
             + public.iter().map(|s| s.signatures.len()).sum::<usize>()
             + secret.iter().map(|s| s.signatures.len()).sum::<usize>();
-        Ok(Self {
+        Self {
             uids: details.users.len() + details.user_attributes.len(),
             subkeys: public.len() + secret.len(),
             signatures,
             revocations: details.revocation_signatures.len(),
-            secrets: usize::from(key.is_secret()) + secret.len(),
-        })
+            secrets: secret_count(key),
+        }
     }
 
     fn additions_since(&self, before: Self) -> Self {
@@ -149,7 +152,7 @@ pub(crate) fn import_keys(
     let keystore = store::open_keystore(keystore_path)?;
     let mut keys = Vec::new();
     let errors = read_keys(paths, recursive, |key| {
-        keys.push(import_one_key(&keystore, key)?);
+        keys.push(import_one_key(&keystore, key.for_import(&keystore)?)?);
         Ok(())
     });
     Ok((keys, errors))
@@ -160,7 +163,7 @@ pub(crate) fn import_keys(
 pub(crate) fn read_keys(
     paths: &[PathBuf],
     recursive: Option<bool>,
-    mut process: impl FnMut(PublicOrSecret) -> Result<()>,
+    mut process: impl FnMut(KeyInput) -> Result<()>,
 ) -> KeyReadErrors {
     let mut errors = KeyReadErrors::default();
     if paths.is_empty() {
@@ -181,7 +184,7 @@ pub(crate) fn read_keys(
 fn read_dir(
     dir: &Path,
     recursive: bool,
-    process: &mut impl FnMut(PublicOrSecret) -> Result<()>,
+    process: &mut impl FnMut(KeyInput) -> Result<()>,
     errors: &mut KeyReadErrors,
 ) -> Result<()> {
     log::debug!("read_dir: scanning {:?} recursive={}", dir, recursive);
@@ -212,7 +215,7 @@ fn is_key_file(path: &Path) -> bool {
 
 fn read_file(
     path: &Path,
-    process: &mut impl FnMut(PublicOrSecret) -> Result<()>,
+    process: &mut impl FnMut(KeyInput) -> Result<()>,
     errors: &mut KeyReadErrors,
 ) {
     let data = match read_input(path) {
@@ -232,7 +235,7 @@ fn read_file(
     }
 }
 
-fn read_stream(data: &[u8], mut visit: impl FnMut(Result<PublicOrSecret>)) -> Result<()> {
+fn read_stream(data: &[u8], mut visit: impl FnMut(Result<KeyInput>)) -> Result<()> {
     if armor::is_binary(data) {
         return read_keyring(data, &mut visit);
     }
@@ -243,15 +246,6 @@ fn read_stream(data: &[u8], mut visit: impl FnMut(Result<PublicOrSecret>)) -> Re
         {
             visit(Err(e));
         }
-    }
-    Ok(())
-}
-
-fn read_keyring(data: &[u8], visit: &mut impl FnMut(Result<PublicOrSecret>)) -> Result<()> {
-    let mut keys = PublicOrSecret::from_bytes_many(data)?.peekable();
-    ensure!(keys.peek().is_some(), "No OpenPGP keys found");
-    for key in keys {
-        visit(key.map_err(Into::into));
     }
     Ok(())
 }
@@ -300,6 +294,7 @@ pub(crate) fn checked_public_key(key: PublicOrSecret) -> Result<SignedPublicKey>
 }
 
 fn import_one_key(keystore: &KeyStore, key: PublicOrSecret) -> Result<ImportedKey> {
+    let secret = secret_count(&key) > 0;
     let data = Zeroizing::new(key.to_bytes()?);
     checked_public_key(key)?;
     let info = wecanencrypt::parse_key_bytes(&data, false)?;
@@ -319,24 +314,102 @@ fn import_one_key(keystore: &KeyStore, key: PublicOrSecret) -> Result<ImportedKe
         fingerprint: info.fingerprint,
         key_id: info.key_id,
         change,
-        secret: info.is_secret,
+        secret,
     })
 }
 
+/// GnuPG's --export-secret-subkeys leaves a GNU dummy (mode 1)
+/// in place of unavailable material. Mode 2 denotes a card reference.
+fn is_gnu_stub(params: &SecretParams) -> bool {
+    let SecretParams::Encrypted(params) = params else {
+        return false;
+    };
+    let s2k = match params.string_to_key_params() {
+        S2kParams::Cfb { s2k, .. } | S2kParams::MalleableCfb { s2k, .. } => s2k,
+        _ => return false,
+    };
+    matches!(s2k, StringToKey::Private { typ: 101, unknown }
+        if matches!(unknown.as_ref(), [0, b'G', b'N', b'U', 1 | 2, ..]))
+}
+
+pub(crate) fn primary_is_stub(raw: &[u8]) -> Result<bool> {
+    Ok(
+        matches!(stored_key(raw)?, PublicOrSecret::Secret(k) if is_gnu_stub(k.primary_key.secret_params())),
+    )
+}
+
+fn secret_count(key: &PublicOrSecret) -> usize {
+    let PublicOrSecret::Secret(key) = key else {
+        return 0;
+    };
+    usize::from(!is_gnu_stub(key.primary_key.secret_params()))
+        + key
+            .secret_subkeys
+            .iter()
+            .filter(|sk| !is_gnu_stub(sk.key.secret_params()))
+            .count()
+}
+
+/// wecanencrypt retains the destination secret packets on a fingerprint
+/// match. After its merge, fill only missing secrets, preserving all the
+/// merged signatures and any real secret material already on disk.
+fn restore_stubs(merged: &mut PublicOrSecret, incoming: &[u8]) -> Result<bool> {
+    let PublicOrSecret::Secret(key) = merged else {
+        return Ok(false);
+    };
+    if !is_gnu_stub(key.primary_key.secret_params())
+        && !key
+            .secret_subkeys
+            .iter()
+            .any(|sk| is_gnu_stub(sk.key.secret_params()))
+    {
+        return Ok(false);
+    }
+    let PublicOrSecret::Secret(update) = stored_key(incoming)? else {
+        return Ok(false);
+    };
+    ensure!(
+        key.primary_key.fingerprint() == update.primary_key.fingerprint(),
+        "Mismatched primary key"
+    );
+    let mut changed = false;
+    if is_gnu_stub(key.primary_key.secret_params())
+        && !is_gnu_stub(update.primary_key.secret_params())
+    {
+        key.primary_key = update.primary_key;
+        changed = true;
+    }
+    for sub in &mut key.secret_subkeys {
+        if is_gnu_stub(sub.key.secret_params()) {
+            if let Some(real) = update.secret_subkeys.iter().find(|sk| {
+                sk.key.fingerprint() == sub.key.fingerprint()
+                    && !is_gnu_stub(sk.key.secret_params())
+            }) {
+                sub.key = real.key.clone();
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
+}
+
 /// Merge new key data into an existing keystore entry.
-/// An identical merge needs neither a database write nor a component count.
 fn merge_and_reimport(
     keystore: &wecanencrypt::KeyStore,
     fingerprint: &str,
     new_data: &[u8],
 ) -> Result<Option<KeyCounts>> {
     let existing = Zeroizing::new(keystore.export_key(fingerprint)?);
-    let merged = wecanencrypt::merge_keys(&existing, new_data).context("Key merge failed")?;
-
+    let mut merged = wecanencrypt::merge_keys(&existing, new_data).context("Key merge failed")?;
+    let mut key = stored_key(&merged)?;
+    if restore_stubs(&mut key, new_data)? {
+        merged = Zeroizing::new(key.to_bytes()?);
+    }
     if existing == merged {
         return Ok(None);
     }
-    let added = KeyCounts::from_bytes(&merged)?.additions_since(KeyCounts::from_bytes(&existing)?);
+    let added =
+        KeyCounts::from_key(&key).additions_since(KeyCounts::from_key(&stored_key(&existing)?));
     keystore.import_key(&merged)?;
     Ok(Some(added))
 }

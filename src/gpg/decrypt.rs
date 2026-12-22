@@ -36,21 +36,9 @@ fn rejected_card_pin(e: &anyhow::Error) -> bool {
     )
 }
 
-enum Recipients<'a> {
-    Keys(Vec<String>),
-    Passphrase(Box<symmetric::Envelope<'a>>),
-}
-
-/// Both --list-only and actual decryption must identify the same message
-/// type, without consulting the keystore or requesting a password.
-fn inspect(ciphertext: &[u8], mut status: impl Write) -> Result<Recipients<'_>> {
-    let result = match ltd::recipients_of(ciphertext) {
-        Ok(ids) if !ids.is_empty() => Ok(Recipients::Keys(ids)),
-        Ok(_) => symmetric::inspect(ciphertext)
-            .map(Box::new)
-            .map(Recipients::Passphrase),
-        Err(_) => Err(anyhow::anyhow!("Failed to inspect encrypted message")),
-    };
+/// Listing and decryption share the same recipient inspection.
+fn inspect(ciphertext: &[u8], mut status: impl Write) -> Result<symmetric::Recipients<'_>> {
+    let result = symmetric::inspect(ciphertext);
     if result.is_err() {
         writeln!(status, "[GNUPG:] NODATA 1")?;
     }
@@ -103,28 +91,31 @@ pub fn decrypt_with_options(
     mut status_out: impl Write,
 ) -> Result<()> {
     let ciphertext = read_input(input)?;
-    let recipients = inspect(&ciphertext, &mut status_out)?;
-    let symmetric = matches!(recipients, Recipients::Passphrase(_));
-    let decrypted = match recipients {
-        Recipients::Passphrase(envelope) => {
-            symmetric::decrypt(*envelope, &options, verify, keystore_path, &mut status_out)
-        }
-        Recipients::Keys(key_ids) => {
-            anyhow::ensure!(
-                options.passphrase.is_none(),
-                "Explicit passphrase options require a symmetric message"
-            );
-            let keystore = store::open_keystore(keystore_path)?;
-            if verify {
-                decrypt_verify_for_keys(&ciphertext, &keystore, &key_ids)
-            } else {
-                decrypt_for_keys(&ciphertext, &keystore, &key_ids).map(|plaintext| {
-                    ltd::DecryptVerifyResult {
-                        plaintext,
-                        outcome: DecryptVerifyOutcome::Unsigned,
-                    }
-                })
-            }
+    let symmetric::Recipients {
+        key_ids,
+        passphrase,
+    } = inspect(&ciphertext, &mut status_out)?;
+    // An explicit message password selects the SKESK on mixed messages.
+    // Otherwise keep the normal card/software path for visible recipients.
+    let envelope = passphrase.filter(|_| key_ids.is_empty() || options.passphrase.is_some());
+    let symmetric = envelope.is_some();
+    let decrypted = if let Some(envelope) = envelope {
+        symmetric::decrypt(envelope, &options, verify, keystore_path, &mut status_out)
+    } else {
+        anyhow::ensure!(
+            options.passphrase.is_none(),
+            "Explicit passphrase options require a symmetric message"
+        );
+        let keystore = store::open_keystore(keystore_path)?;
+        if verify {
+            decrypt_verify_for_keys(&ciphertext, &keystore, &key_ids)
+        } else {
+            decrypt_for_keys(&ciphertext, &keystore, &key_ids).map(|plaintext| {
+                ltd::DecryptVerifyResult {
+                    plaintext,
+                    outcome: DecryptVerifyOutcome::Unsigned,
+                }
+            })
         }
     };
 
@@ -213,6 +204,16 @@ fn try_decrypt_on_card(
     }
 }
 
+/// For a subkey-only backup the primary cannot be unlocked. In that case
+/// libtumpa checks the password on the addressed secret subkey during
+/// decryption. Both software paths cache only after successful decryption.
+fn verify_decryption_passphrase(data: &[u8], pass: &Passphrase, fp: &str) -> Result<()> {
+    if !crate::keystore::primary_is_stub(data)? {
+        verify_software_passphrase(data, pass, fp)?;
+    }
+    Ok(())
+}
+
 /// Software fallback: find a secret key in the keystore for one of the
 /// recipient key IDs, prompt for its passphrase, and decrypt.
 fn decrypt_with_software(
@@ -239,7 +240,7 @@ fn decrypt_with_software(
     // expects directly without a plaintext `to_string()` copy.
     let passphrase: Passphrase =
         pinentry::get_passphrase(&desc, "Passphrase", Some(&key_info.fingerprint))?;
-    verify_software_passphrase(&key_data, &passphrase, &key_info.fingerprint)?;
+    verify_decryption_passphrase(&key_data, &passphrase, &key_info.fingerprint)?;
 
     match ltd::decrypt_with_key(&key_data, ciphertext, &passphrase) {
         Ok(z) => {
@@ -386,7 +387,7 @@ fn decrypt_and_verify_with_software(
     );
     let passphrase: Passphrase =
         pinentry::get_passphrase(&desc, "Passphrase", Some(&key_info.fingerprint))?;
-    verify_software_passphrase(&key_data, &passphrase, &key_info.fingerprint)?;
+    verify_decryption_passphrase(&key_data, &passphrase, &key_info.fingerprint)?;
 
     match ltd::decrypt_and_verify_with_key(keystore, &key_data, ciphertext, &passphrase) {
         Ok(r) => {
@@ -494,14 +495,13 @@ pub fn decrypt_list_only(input: &Path, _keystore_path: Option<&PathBuf>) -> Resu
 
 pub fn list_recipients(input: &Path, mut status: impl Write) -> Result<()> {
     let ciphertext = read_input(input)?;
-    match inspect(&ciphertext, &mut status)? {
-        Recipients::Passphrase(_) => eprintln!("gpg: encrypted with a passphrase"),
-        Recipients::Keys(ids) => {
-            for kid in ids {
-                // pass parses: gpg: public key is ([A-F0-9]+)
-                eprintln!("gpg: public key is {}", kid.to_uppercase());
-            }
-        }
+    let recipients = inspect(&ciphertext, &mut status)?;
+    if recipients.passphrase.is_some() {
+        eprintln!("gpg: encrypted with a passphrase");
+    }
+    for kid in recipients.key_ids {
+        // pass parses: gpg: public key is ([A-F0-9]+)
+        eprintln!("gpg: public key is {kid}");
     }
     writeln!(status, "[GNUPG:] BEGIN_DECRYPTION")?;
     writeln!(status, "[GNUPG:] END_DECRYPTION")?;

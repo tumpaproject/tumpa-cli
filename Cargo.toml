@@ -46,8 +46,8 @@ default = []
 experimental = []
 
 [dependencies]
-wecanencrypt = { version = "0.19.0", features = ["keystore", "card-pcsc", "network"] }
-libtumpa = { git = "https://github.com/tumpaproject/libtumpa.git", rev = "dac204d96dcb0415463886ac00faa9b1ffb8f1e9", features = ["card", "network"] }
+wecanencrypt = { version = "0.19", features = ["keystore", "card-pcsc", "network", "pqc"] }
+libtumpa = { version = "0.5", features = ["card", "network"] }
 # Must match wecanencrypt's pgp dependency exactly -- both crates parse
 # detached signatures using pgp::composed::DetachedSignature, and a version
 # mismatch could cause parser disagreement (see verify.rs dual-parse note).
@@ -120,6 +120,3 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # on the error's Display text, so a version skew would test the wrong
 # strings).
 openpgp-card = "0.7.4"
-
-[patch.crates-io]
-wecanencrypt = { git = "https://github.com/kushaldas/wecanencrypt.git", rev = "1b446e0998fa3211e64a29d616adb97c0d42f803" }

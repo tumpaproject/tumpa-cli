@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use pgp::composed::PublicOrSecret;
-use pgp::packet::{Packet, PacketParser, PacketTrait};
+use pgp::packet::{Packet, PacketParser, PacketTrait, SignatureType};
 use pgp::types::KeyDetails;
 use tempfile::tempdir;
 
@@ -138,6 +138,81 @@ fn v6_fingerprints_and_key_ids_select_the_same_public_certificate() {
             success(tcli(home, &["export", "--binary", selector], b"")),
             public
         );
+    }
+}
+
+#[test]
+fn primary_revocations_survive_import_inspection_and_public_export() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let key = wecanencrypt::create_key_simple("", &["Test <test@example.invalid>"]).unwrap();
+    let public = success(tclig(home, &["--dearmor"], key.public_key.as_bytes()));
+    assert_public_only(&public, 1);
+    let revoked = wecanencrypt::revoke_key(&key.secret_key, "").unwrap();
+    let mut revocation = Vec::new();
+    for packet in PacketParser::new(revoked.as_slice()) {
+        if let Packet::Signature(sig) = packet.unwrap() {
+            if sig.typ() == Some(SignatureType::KeyRevocation) {
+                sig.to_writer_with_header(&mut revocation).unwrap();
+            }
+        }
+    }
+    assert!(!revocation.is_empty());
+    let bundle = [public.as_slice(), &revocation].concat();
+    let listing = success(tclig(home, &["--show-keys", "--with-colons"], &bundle));
+    assert!(listing.starts_with(b"pub:r:"));
+    assert!(!tclig(home, &["--show-keys"], &revocation).status.success());
+    assert!(!home.join("test.db").exists());
+
+    for (binary, flag) in [
+        (env!("CARGO_BIN_EXE_tcli"), "import"),
+        (env!("CARGO_BIN_EXE_tclig"), "--import"),
+    ] {
+        let import = |dir: &Path, input: &[u8]| run(command(dir, binary).arg(flag), input);
+        let empty = tempdir().unwrap();
+        let home = empty.path();
+        assert!(!import(home, &revocation).status.success());
+        let unrelated = success(tclig(home, &["--dearmor"], PUBLIC));
+        let mismatched = [unrelated.as_slice(), &revocation].concat();
+        assert!(!import(home, &mismatched).status.success());
+        assert!(success(tclig(home, &["--export"], b"")).is_empty());
+
+        for input in [&bundle, &revoked] {
+            let fresh = tempdir().unwrap();
+            success(import(fresh.path(), input));
+            let export = success(tclig(fresh.path(), &["--export"], b""));
+            assert_public_only(&export, 1);
+            assert!(
+                wecanencrypt::parse_key_bytes(&export, true)
+                    .unwrap()
+                    .is_revoked
+            );
+        }
+
+        success(import(home, &key.secret_key));
+        let before = success(tclig(home, &["--export"], b""));
+        let mut damaged = revocation.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(!import(home, &damaged).status.success());
+        assert_eq!(success(tclig(home, &["--export"], b"")), before);
+        success(import(home, &revocation));
+        let export = success(tclig(home, &["--export"], b""));
+        assert!(
+            wecanencrypt::parse_key_bytes(&export, true)
+                .unwrap()
+                .is_revoked
+        );
+        success(import(home, &revocation));
+        success(import(home, &public));
+        assert_eq!(success(tclig(home, &["--export"], b"")), export);
+        for flag in ["-k", "-K"] {
+            let listing = success(tclig(home, &[flag, &key.fingerprint], b""));
+            for record in String::from_utf8(listing).unwrap().lines() {
+                if !record.starts_with("fpr:") {
+                    assert_eq!(record.split(':').nth(1), Some("r"), "{record}");
+                }
+            }
+        }
     }
 }
 

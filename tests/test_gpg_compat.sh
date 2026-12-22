@@ -76,8 +76,8 @@ cmp secret-expected secret-actual
 
 echo "Use the imported secret key in its isolated home"
 printf 'test message\n' > clear
-g --recipient "$fp" --encrypt < clear > from-gpg
-TUMPA_PASSPHRASE=$(< passphrase) t -d from-gpg | cmp clear -
+g --recipient "$fp" --encrypt < clear > public-message.gpg
+TUMPA_PASSPHRASE=$(< passphrase) t -d public-message.gpg | cmp clear -
 t --recipient "$fp" --encrypt < clear > from-tclig
 g --decrypt from-tclig | cmp clear -
 [[ ! -e $TUMPA_KEYSTORE ]]
@@ -197,6 +197,121 @@ grep -q '^\[GNUPG:\] GOODSIG ' status
 "$tclig" --homedir "$tmp/empty" --passphrase-file passphrase \
     --status-fd 3 --verify-decrypt -d signed.gpg 3> status | cmp original -
 grep -q "NO_PUBKEY ${fp: -16}" status
+
+echo "Restore a subkey-only backup and later add the real primary"
+restore() {
+    "$tclig" --batch --homedir "$tmp/restore" "$@"
+}
+g --export-secret-subkeys "$fp" > partial.pgp
+restore --import partial.pgp
+if TUMPA_PASSPHRASE=wrong restore -d public-message.gpg > plaintext; then
+    echo "Decrypted with an incorrect subkey passphrase" >&2
+    exit 1
+fi
+[[ ! -s plaintext ]]
+TUMPA_PASSPHRASE=$(< passphrase) restore -d public-message.gpg | cmp clear -
+TUMPA_PASSPHRASE=$(< passphrase) restore --verify-decrypt -d public-message.gpg | cmp clear -
+restore --status-fd 1 --import secret.asc > status
+grep -q "IMPORT_OK 17 $fp" status
+restore --status-fd 1 --import partial.pgp > status
+grep -q "IMPORT_OK 16 $fp" status
+TUMPA_PASSPHRASE=$(< passphrase) restore -bu "$fp" < clear > restored.sig
+g --verify restored.sig clear
+TUMPA_PASSPHRASE=$(< passphrase) restore -d public-message.gpg | cmp clear -
+restore --export "$fp" | cmp public.pgp -
+
+echo "Decrypt a mixed message using either recipient"
+printf 'independent message password\n' > mixed-pass
+g --passphrase-file mixed-pass --s2k-count 65536 -r "$fp" -ec < clear > mixed.gpg
+"$tclig" --homedir "$tmp/no-keys" --batch --passphrase-file mixed-pass \
+    -d mixed.gpg | cmp clear -
+[[ ! -e $tmp/no-keys/keys.db ]]
+TUMPA_PASSPHRASE=$(< passphrase) t -d mixed.gpg | cmp clear -
+t --list-only -d mixed.gpg 2> recipients
+grep -q 'encrypted with a passphrase' recipients
+grep -q 'public key is ' recipients
+for message in mixed.gpg public-message.gpg; do
+    if t --passphrase-file passphrase -d "$message" > plaintext; then
+        echo "Unexpected success using the key password as a message password" >&2
+        exit 1
+    fi
+    [[ ! -s plaintext ]]
+done
+
+echo "Verify canonical text before converting line endings for output"
+printf 'one\ntwo\n' > lines
+g --s2k-count 65536 -tc < lines > text.gpg
+t --passphrase-file passphrase -d text.gpg | cmp lines -
+g --s2k-count 65536 --local-user "$fp" -tsc < lines > signed-text.gpg
+t --passphrase-file passphrase --verify-decrypt -d signed-text.gpg \
+    2> status | cmp lines -
+grep -q '^\[GNUPG:\] GOODSIG ' status
+printf 'one\r\ntwo\r\n' > crlf
+g --s2k-count 65536 -c < crlf > binary.gpg
+t --passphrase-file passphrase -d binary.gpg | cmp crlf -
+
+echo "Compare file inspection and filtered listings for revoked identities"
+g --quick-revoke-uid "$fp" 'Second user ID <second@example.invalid>'
+g --export "$fp" > revoked-uid.pgp
+t --show-keys revoked-uid.pgp > listing
+grep -Fq '[ revoked] Second user ID' listing
+t --import revoked-uid.pgp
+for flag in -k -K; do
+    t "$flag" '<second@example.invalid>' > listing
+    grep -q '^uid:r:.*second@example.invalid' listing
+done
+
+echo "Keep a primary revocation even when it follows the last subkey"
+# GnuPG prefixes the BEGIN line with a colon to prevent accidental import.
+sed -n '/^:-----BEGIN PGP/,$p' "$GNUPGHOME/openpgp-revocs.d/$fp.rev" \
+    | sed '1s/^://' > revoke.asc
+g --dearmor < revoke.asc > revoke.pgp
+cat revoked-uid.pgp revoke.pgp > bundle.pgp
+g --import revoke.asc
+g --export "$fp" > revoked.pgp
+validity() {
+    awk -F: '$1 == "pub" || $1 == "uid" || $1 == "sub" {print $1,$2}' | sort
+}
+g --with-colons --show-keys revoked.pgp | validity > expected
+grep -q '^sub r$' expected
+for input in bundle.pgp revoked.pgp; do
+    t --show-keys --with-colons "$input" | validity > actual
+    cmp expected actual
+done
+"$tclig" --homedir "$tmp/bundle" --import bundle.pgp
+"$tclig" --homedir "$tmp/bundle" --export "$fp" \
+    | g --with-colons --show-keys | validity > actual
+cmp expected actual
+t --import --status-fd 1 revoke.asc > status
+grep -q "IMPORT_OK 4 $fp" status
+t -K "$fp" > listing
+grep -q '^sec:r:' listing
+grep -q '^ssb:r:' listing
+t --fingerprint "$fp" > listing
+grep -q '^sub .*\[revoked\]' listing
+
+echo "Report all primary capabilities for a multipurpose RSA key"
+"$gpg" --batch --pinentry-mode loopback --passphrase-file passphrase \
+    --quick-generate-key 'RSA User <rsa@example.invalid>' rsa2048 sign,encr 1d
+g --export rsa@example.invalid > rsa.pgp
+g --with-colons --show-keys rsa.pgp > listing
+awk -F: '$1 == "pub" && $12 ~ /^esc/ {ok=1} END {exit !ok}' listing
+t --show-keys rsa.pgp > listing
+grep -Fq '[SCE]' listing
+t --show-keys --with-colons rsa.pgp > listing
+awk -F: '$1 == "pub" && $12 == "esc" {ok=1} END {exit !ok}' listing
+t --import rsa.pgp
+t --fingerprint rsa@example.invalid > listing
+grep -Fq '[SCE]' listing
+
+echo "Inspect a public-key message using GnuPG's default preferences"
+# Some GnuPG versions select tag 20 here. Recipient inspection works
+# independently of the public-key backend's support for that format.
+"$gpg" --batch --recipient rsa@example.invalid --encrypt < clear > default.gpg
+rsa_id=$(g --with-colons --show-keys rsa.pgp | awk -F: '$1 == "pub" {print $5}')
+[[ -n $rsa_id ]]
+t --list-only -d default.gpg 2> recipients
+grep -Fq "public key is $rsa_id" recipients
 
 echo "Read an interactive passphrase containing spaces and a percent sign"
 cat > mock-pinentry <<'EOF'

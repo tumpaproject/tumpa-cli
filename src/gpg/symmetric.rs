@@ -1,4 +1,4 @@
-//! Passphrase-only OpenPGP messages. These have a symmetric-key encrypted
+//! Passphrase recipients in OpenPGP messages. These have a symmetric-key encrypted
 //! session key (SKESK) and do not require a key database or an agent.
 
 use std::io::{self, Read, Write};
@@ -9,7 +9,9 @@ use libtumpa::decrypt::{DecryptVerifyOutcome, DecryptVerifyResult};
 use libtumpa::verify::{verify_detached, VerifyOutcome};
 use pgp::composed::{DecryptionOptions, Edata, Esk, Message, MessageBuilder, TheRing};
 use pgp::crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm};
-use pgp::packet::{PacketTrait, ProtectedDataConfig, SymEncryptedProtectedDataConfig};
+use pgp::packet::{
+    PacketTrait, ProtectedDataConfig, PublicKeyEncryptedSessionKey, SymEncryptedProtectedDataConfig,
+};
 use pgp::types::{Password, StringToKey};
 use zeroize::Zeroizing;
 
@@ -121,32 +123,60 @@ pub(super) struct Envelope<'a> {
     protection: ProtectedDataConfig,
 }
 
-/// Check the envelope before prompting. An empty recipient list can also
-/// mean a malformed or unencrypted message. Never opt into legacy SED.
-pub(super) fn inspect(ciphertext: &[u8]) -> Result<Envelope<'_>> {
+pub(super) struct Recipients<'a> {
+    pub key_ids: Vec<String>,
+    pub passphrase: Option<Envelope<'a>>,
+}
+
+/// Inspect both kinds of recipient in the same envelope before prompting.
+pub(super) fn inspect(ciphertext: &[u8]) -> Result<Recipients<'_>> {
     let (message, _) =
         Message::from_reader(ciphertext).map_err(|_| anyhow::anyhow!("Invalid OpenPGP message"))?;
     let Message::Encrypted { esk, edata, .. } = &message else {
         anyhow::bail!("Expected an encrypted OpenPGP message");
     };
-    let (cipher, s2k) = esk
-        .iter()
-        .find_map(|e| match e {
-            Esk::SymKeyEncryptedSessionKey(k) => k.sym_algorithm().zip(k.s2k()),
-            _ => None,
-        })
-        .context("No supported symmetric session key or public-key recipient found")?;
+    let mut key_ids = Vec::new();
+    let mut password = None;
+    for recipient in esk {
+        match recipient {
+            Esk::PublicKeyEncryptedSessionKey(PublicKeyEncryptedSessionKey::V3 { id, .. }) => {
+                key_ids.push(hex::encode_upper(id))
+            }
+            Esk::PublicKeyEncryptedSessionKey(PublicKeyEncryptedSessionKey::V6 {
+                fingerprint: Some(fp),
+                ..
+            }) => key_ids.push(hex::encode_upper(fp.as_bytes())),
+            Esk::SymKeyEncryptedSessionKey(k) if password.is_none() => {
+                password = k.sym_algorithm().zip(k.s2k())
+            }
+            _ => {}
+        }
+    }
+    let Some((cipher, s2k)) = password else {
+        ensure!(
+            !key_ids.is_empty(),
+            "No supported symmetric session key or public-key recipient found"
+        );
+        return Ok(Recipients {
+            key_ids,
+            passphrase: None,
+        });
+    };
     let protection = match edata {
         Edata::SymEncryptedProtectedData { reader } | Edata::GnupgAeadData { reader } => {
             reader.config().clone()
         }
         Edata::SymEncryptedData { .. } => anyhow::bail!("Message lacks integrity protection"),
     };
-    Ok(Envelope {
+    let envelope = Envelope {
         cipher,
         s2k: s2k.clone(),
         protection,
         message,
+    };
+    Ok(Recipients {
+        key_ids,
+        passphrase: Some(envelope),
     })
 }
 
@@ -210,6 +240,12 @@ pub(super) fn decrypt(
     } else {
         DecryptVerifyOutcome::Unsigned
     };
+    // The signature covers the canonical bytes. Convert only for local
+    // output, after verification, and leave binary literal packets intact.
+    #[cfg(unix)]
+    if matches!(mode, b't' | b'u') {
+        localize_text(&mut plaintext);
+    }
     writeln!(status, "[GNUPG:] PLAINTEXT {mode:02X} {created} {filename}")?;
     writeln!(status, "[GNUPG:] PLAINTEXT_LENGTH {}", plaintext.len())?;
     Ok(DecryptVerifyResult { plaintext, outcome })
@@ -250,4 +286,25 @@ fn verify_signature(
             issuer_ids: vec![key_id],
         },
     })
+}
+
+#[cfg(unix)]
+fn localize_text(data: &mut Vec<u8>) {
+    let mut out = 0;
+    for i in 0..data.len() {
+        if data[i] == b'\r' && data.get(i + 1) == Some(&b'\n') {
+            continue;
+        }
+        data[out] = data[i];
+        out += 1;
+    }
+    data.truncate(out);
+}
+
+#[cfg(unix)]
+#[test]
+fn text_conversion_only_removes_cr_before_lf() {
+    let mut data = b"one\r\ntwo\nthree\r\r\n\xff\r".to_vec();
+    localize_text(&mut data);
+    assert_eq!(data, b"one\ntwo\nthree\r\n\xff\r");
 }

@@ -31,6 +31,13 @@ Use
 for an isolated
 .IR DIR/keys.db .
 GnuPG configuration and keyrings are separate.
+.PP
+Use
+.B \-\-show\-keys
+to inspect a certificate from a file or standard input without opening
+the keystore. Add
+.B \-\-with\-colons
+for machine-readable output.
 .SH COMPATIBILITY
 Signing reads standard input and writes standard output.
 Specify the signing key with
@@ -49,6 +56,7 @@ Check fingerprints before importing keys.
 GnuPG's trust database is not consulted.
 .SH EXAMPLES
 .nf
+tclig \-\-show\-keys keys.asc
 tclig \-\-list\-keys \-\-with\-colons
 tclig \-e \-r FINGERPRINT \-o message.gpg message
 tclig \-d message.gpg
