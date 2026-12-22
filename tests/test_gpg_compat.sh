@@ -241,6 +241,28 @@ fi
 [[ ! -s plaintext ]]
 TUMPA_PASSPHRASE=$(< passphrase) restore -d public-message.gpg | cmp clear -
 TUMPA_PASSPHRASE=$(< passphrase) restore --verify-decrypt -d public-message.gpg | cmp clear -
+if "$gpg" --dump-options | grep -Fx -- '--force-aead' > /dev/null; then
+    echo "Decrypt GnuPG tag 20 with an offline primary and a local subkey"
+    g --force-aead --recipient "$fp" --encrypt < original > public-ocb.gpg
+    if TUMPA_PASSPHRASE=wrong restore -d public-ocb.gpg > plaintext; then
+        echo "Decrypted an OCB message with an incorrect subkey passphrase" >&2
+        exit 1
+    fi
+    [[ ! -s plaintext ]]
+    TUMPA_PASSPHRASE=$(< passphrase) restore -d public-ocb.gpg | cmp original -
+    g --force-aead --local-user "$fp" --recipient "$fp" --sign --encrypt --armor \
+        < clear > signed-ocb.asc
+    TUMPA_PASSPHRASE=$(< passphrase) t --verify-decrypt -d signed-ocb.asc \
+        2> status | cmp clear -
+    grep -q '^\[GNUPG:\] GOODSIG ' status
+    size=$(wc -c < public-ocb.gpg)
+    head -c "$((size - 1))" public-ocb.gpg > truncated.gpg
+    if TUMPA_PASSPHRASE=$(< passphrase) t -d truncated.gpg > plaintext; then
+        echo "Accepted a truncated public-key OCB message" >&2
+        exit 1
+    fi
+    [[ ! -s plaintext ]]
+fi
 restore --status-fd 1 --import secret.asc > status
 grep -q "IMPORT_OK 17 $fp" status
 restore --status-fd 1 --import partial.pgp > status

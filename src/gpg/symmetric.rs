@@ -119,8 +119,7 @@ pub fn encrypt(
     Ok(())
 }
 
-pub(super) struct Envelope<'a> {
-    message: Message<'a>,
+pub(super) struct PasswordRecipient {
     wrapping_cipher: SymmetricKeyAlgorithm,
     s2k: StringToKey,
     protection: ProtectedDataConfig,
@@ -128,7 +127,8 @@ pub(super) struct Envelope<'a> {
 
 pub(super) struct Recipients<'a> {
     pub key_ids: Vec<String>,
-    pub passphrase: Option<Envelope<'a>>,
+    pub passphrase: Option<PasswordRecipient>,
+    pub message: Message<'a>,
 }
 
 /// Inspect both kinds of recipient in the same envelope before prompting.
@@ -163,6 +163,7 @@ pub(super) fn inspect(ciphertext: &[u8]) -> Result<Recipients<'_>> {
         return Ok(Recipients {
             key_ids,
             passphrase: None,
+            message,
         });
     };
     let protection = match edata {
@@ -171,31 +172,32 @@ pub(super) fn inspect(ciphertext: &[u8]) -> Result<Recipients<'_>> {
         }
         Edata::SymEncryptedData { .. } => anyhow::bail!("Message lacks integrity protection"),
     };
-    let envelope = Envelope {
+    let recipient = PasswordRecipient {
         wrapping_cipher,
         s2k: s2k.clone(),
         protection,
-        message,
     };
     Ok(Recipients {
         key_ids,
-        passphrase: Some(envelope),
+        passphrase: Some(recipient),
+        message,
     })
 }
 
 pub(super) fn decrypt(
-    encrypted: Envelope<'_>,
+    message: Message<'_>,
+    recipient: PasswordRecipient,
     options: &Options,
     verify: bool,
     keystore_path: Option<&PathBuf>,
     mut status: impl Write,
 ) -> Result<DecryptVerifyResult> {
-    need_passphrase(&mut status, encrypted.wrapping_cipher, &encrypted.s2k)?;
+    need_passphrase(&mut status, recipient.wrapping_cipher, &recipient.s2k)?;
     let password = options.password(false, &mut status)?;
     writeln!(status, "[GNUPG:] BEGIN_DECRYPTION")?;
     // A v4 SKESK can wrap a session key for a different payload cipher.
     // Unwrap once and let rPGP check that all recovered keys agree.
-    let Message::Encrypted { esk, .. } = &encrypted.message else {
+    let Message::Encrypted { esk, .. } = &message else {
         anyhow::bail!("Expected an encrypted OpenPGP message");
     };
     let session_keys: Vec<_> = esk
@@ -218,12 +220,11 @@ pub(super) fn decrypt(
         decrypt_options: DecryptionOptions::new().enable_gnupg_aead(),
         ..Default::default()
     };
-    let mut decrypted = encrypted
-        .message
+    let mut decrypted = message
         .decrypt_the_ring(ring, false)
         .and_then(|(msg, _)| msg.decompress())
         .map_err(|_| anyhow::anyhow!("Symmetric decryption failed"))?;
-    let (mdc, cipher, aead) = match encrypted.protection {
+    let (mdc, cipher, aead) = match recipient.protection {
         ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V1) => {
             (2, session_cipher.context("Missing session key cipher")?, 0)
         }
@@ -258,7 +259,11 @@ pub(super) fn decrypt(
         .read_to_end(&mut plaintext)
         .map_err(|_| anyhow::anyhow!("Symmetric decryption failed"))?;
     let outcome = if verify && decrypted.is_signed() {
-        verify_signature(&decrypted, &plaintext, keystore_path)?
+        verify_signature(
+            &decrypted,
+            &plaintext,
+            &store::open_keystore(keystore_path)?,
+        )?
     } else {
         DecryptVerifyOutcome::Unsigned
     };
@@ -275,10 +280,10 @@ pub(super) fn decrypt(
 
 /// The inner signature covers the literal data. Reuse libtumpa's issuer
 /// resolution, signature verification and revocation checks.
-fn verify_signature(
+pub(super) fn verify_signature(
     message: &Message<'_>,
     plaintext: &[u8],
-    keystore_path: Option<&PathBuf>,
+    store: &wecanencrypt::KeyStore,
 ) -> Result<DecryptVerifyOutcome> {
     let Message::Signed { reader, .. } = message else {
         return Ok(DecryptVerifyOutcome::Unsigned);
@@ -292,9 +297,8 @@ fn verify_signature(
         .signature(0)?
         .context("Missing inner signature")?
         .to_writer_with_header(&mut signature)?;
-    let store = store::open_keystore(keystore_path)?;
     let outcome =
-        verify_detached(&store, plaintext, &signature).map_err(|e| anyhow::anyhow!("{e}"))?;
+        verify_detached(store, plaintext, &signature).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(match outcome {
         VerifyOutcome::Good {
             key_info,

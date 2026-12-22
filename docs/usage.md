@@ -1097,9 +1097,11 @@ integrity-checked SEIPDv1 ciphertext to 1 GiB.
 
 On Unix, passphrase decryption converts CRLF to LF for OpenPGP text
 and UTF-8 literal data after any signature check. Binary data stays
-byte-for-byte intact. GnuPG's OCB format (packet tag 20) is supported
-for passphrase decryption. The public-key backend cannot currently
-decrypt that format.
+byte-for-byte intact. GnuPG's OCB format (packet tag 20) works with a
+message passphrase or a local v4 secret key, including a secret subkey
+with an offline primary. The smartcard backend cannot decrypt tag 20
+messages. For these messages, `--verify-decrypt` checks a single inner
+signature.
 
 ### Decrypting
 
