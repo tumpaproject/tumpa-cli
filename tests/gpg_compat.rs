@@ -752,6 +752,51 @@ fn invalid_passphrase_lines_never_create_output() {
 }
 
 #[test]
+fn symmetric_status_distinguishes_wrapping_and_payload_ciphers() {
+    use pgp::composed::MessageBuilder;
+    use pgp::crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm};
+    use pgp::packet::{PacketHeader, SymKeyEncryptedSessionKey};
+    use pgp::ser::Serialize;
+    use pgp::types::{StringToKey, Tag};
+
+    // MessageBuilder normally uses the same cipher for both layers. Build
+    // the v4 SKESK separately so it wraps an AES-256 session key with AES-128.
+    let mut rng = rand::rng();
+    let wrapping = SymmetricKeyAlgorithm::AES128;
+    let payload = SymmetricKeyAlgorithm::AES256;
+    let message = MessageBuilder::from_bytes("", "different ciphers").seipd_v1(&mut rng, payload);
+    let s2k = StringToKey::new_iterated(&mut rng, HashAlgorithm::Sha256, 96);
+    let key = s2k.derive_key(b"example", wrapping.key_size()).unwrap();
+    let mut wrapped = vec![u8::from(payload)];
+    wrapped.extend_from_slice(message.session_key().as_ref());
+    wrapping
+        .encrypt_with_iv_regular(key.as_ref(), &[0; 16], &mut wrapped)
+        .unwrap();
+    let len = 2 + s2k.write_len() + wrapped.len();
+    let skesk = SymKeyEncryptedSessionKey::V4 {
+        packet_header: PacketHeader::new_fixed(Tag::SymKeyEncryptedSessionKey, len as u32),
+        sym_algorithm: wrapping,
+        s2k,
+        encrypted_key: wrapped.into(),
+    };
+    let mut ciphertext = Vec::new();
+    skesk.to_writer_with_header(&mut ciphertext).unwrap();
+    message.to_writer(&mut rng, &mut ciphertext).unwrap();
+
+    let dir = tempdir().unwrap();
+    let output = tclig(
+        dir.path(),
+        &["--batch", "--passphrase", "example", "--status-fd=2", "-d"],
+        &ciphertext,
+    );
+    let status = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{status}");
+    assert_eq!(output.stdout, b"different ciphers");
+    assert!(status.contains("NEED_PASSPHRASE_SYM 7 3 8"), "{status}");
+    assert!(status.contains("DECRYPTION_INFO 2 9 0"), "{status}");
+}
+
+#[test]
 fn symmetric_passphrase_and_payload_can_share_stdin() {
     let dir = tempdir().unwrap();
     let home = dir.path();
@@ -835,9 +880,14 @@ fn symmetric_failure_never_publishes_plaintext() {
     let mut binary = fs::read(home.join("input.gpg")).unwrap();
     assert_eq!(run(&mut cmd, b"").status.code(), Some(2));
     assert_eq!(fs::read(home.join("input.gpg")).unwrap(), binary);
-    let failed = tclig(home, &["--batch", "--passphrase", "wrong", "-d"], &binary);
+    let failed = tclig(
+        home,
+        &["--batch", "--passphrase", "wrong", "--status-fd=2", "-d"],
+        &binary,
+    );
     assert_eq!(failed.status.code(), Some(2));
     assert!(failed.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("DECRYPTION_INFO"));
     *binary.last_mut().unwrap() ^= 1;
     let failed = tclig(
         home,

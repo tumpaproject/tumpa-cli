@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 use libtumpa::decrypt::{DecryptVerifyOutcome, DecryptVerifyResult};
 use libtumpa::verify::{verify_detached, VerifyOutcome};
-use pgp::composed::{DecryptionOptions, Edata, Esk, Message, MessageBuilder, TheRing};
+use pgp::composed::{
+    decrypt_session_key_with_password, DecryptionOptions, Edata, Esk, Message, MessageBuilder,
+    PlainSessionKey, TheRing,
+};
 use pgp::crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm};
 use pgp::packet::{
     PacketTrait, ProtectedDataConfig, PublicKeyEncryptedSessionKey, SymEncryptedProtectedDataConfig,
@@ -118,7 +121,7 @@ pub fn encrypt(
 
 pub(super) struct Envelope<'a> {
     message: Message<'a>,
-    cipher: SymmetricKeyAlgorithm,
+    wrapping_cipher: SymmetricKeyAlgorithm,
     s2k: StringToKey,
     protection: ProtectedDataConfig,
 }
@@ -152,7 +155,7 @@ pub(super) fn inspect(ciphertext: &[u8]) -> Result<Recipients<'_>> {
             _ => {}
         }
     }
-    let Some((cipher, s2k)) = password else {
+    let Some((wrapping_cipher, s2k)) = password else {
         ensure!(
             !key_ids.is_empty(),
             "No supported symmetric session key or public-key recipient found"
@@ -169,7 +172,7 @@ pub(super) fn inspect(ciphertext: &[u8]) -> Result<Recipients<'_>> {
         Edata::SymEncryptedData { .. } => anyhow::bail!("Message lacks integrity protection"),
     };
     let envelope = Envelope {
-        cipher,
+        wrapping_cipher,
         s2k: s2k.clone(),
         protection,
         message,
@@ -187,11 +190,43 @@ pub(super) fn decrypt(
     keystore_path: Option<&PathBuf>,
     mut status: impl Write,
 ) -> Result<DecryptVerifyResult> {
-    need_passphrase(&mut status, encrypted.cipher, &encrypted.s2k)?;
+    need_passphrase(&mut status, encrypted.wrapping_cipher, &encrypted.s2k)?;
     let password = options.password(false, &mut status)?;
     writeln!(status, "[GNUPG:] BEGIN_DECRYPTION")?;
+    // A v4 SKESK can wrap a session key for a different payload cipher.
+    // Unwrap once and let rPGP check that all recovered keys agree.
+    let Message::Encrypted { esk, .. } = &encrypted.message else {
+        anyhow::bail!("Expected an encrypted OpenPGP message");
+    };
+    let session_keys: Vec<_> = esk
+        .iter()
+        .filter_map(|recipient| match recipient {
+            Esk::SymKeyEncryptedSessionKey(k) => {
+                decrypt_session_key_with_password(k, &password).ok()
+            }
+            _ => None,
+        })
+        .collect();
+    let session_cipher = session_keys
+        .first()
+        .and_then(PlainSessionKey::sym_algorithm);
+    // Keep rPGP's default check-first integrity protection. Drain into a
+    // private buffer so even a late read error cannot publish plaintext.
+    // Also accept GnuPG 2.4's authenticated OCB format (--force-aead).
+    let ring = TheRing {
+        session_keys,
+        decrypt_options: DecryptionOptions::new().enable_gnupg_aead(),
+        ..Default::default()
+    };
+    let mut decrypted = encrypted
+        .message
+        .decrypt_the_ring(ring, false)
+        .and_then(|(msg, _)| msg.decompress())
+        .map_err(|_| anyhow::anyhow!("Symmetric decryption failed"))?;
     let (mdc, cipher, aead) = match encrypted.protection {
-        ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V1) => (2, encrypted.cipher, 0),
+        ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V1) => {
+            (2, session_cipher.context("Missing session key cipher")?, 0)
+        }
         ProtectedDataConfig::Seipd(SymEncryptedProtectedDataConfig::V2 {
             sym_alg, aead, ..
         }) => (0, sym_alg, u8::from(aead)),
@@ -202,19 +237,6 @@ pub(super) fn decrypt(
         "[GNUPG:] DECRYPTION_INFO {mdc} {} {aead}",
         u8::from(cipher)
     )?;
-    // Keep rPGP's default check-first integrity protection. Drain into a
-    // private buffer so even a late read error cannot publish plaintext.
-    // Also accept GnuPG 2.4's authenticated OCB format (--force-aead).
-    let ring = TheRing {
-        message_password: vec![&password],
-        decrypt_options: DecryptionOptions::new().enable_gnupg_aead(),
-        ..Default::default()
-    };
-    let mut decrypted = encrypted
-        .message
-        .decrypt_the_ring(ring, true)
-        .and_then(|(msg, _)| msg.decompress())
-        .map_err(|_| anyhow::anyhow!("Symmetric decryption failed"))?;
     let header = decrypted
         .literal_data_header()?
         .context("Expected literal data")?;
