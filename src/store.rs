@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use pgp::composed::{Deserializable, SignedSecretKey};
 use pgp::ser::Serialize;
-use pgp::types::{KeyDetails, SecretParams};
+use pgp::types::KeyDetails;
 use wecanencrypt::{KeyInfo, KeyStore, SubkeyInfo};
 use zeroize::Zeroizing;
 
@@ -47,16 +47,8 @@ pub fn resolve_for_signing(store: &KeyStore, id: &str) -> Result<(Zeroizing<Vec<
         None if info.can_primary_sign => Some(key.primary_key.secret_params()),
         None => None,
     };
-    // GnuPG's offline and divert-to-card stubs have S2K metadata but
-    // no encrypted secret bytes to unlock.
-    match params {
-        Some(SecretParams::Plain(_)) => return Ok((data, info)),
-        Some(params @ SecretParams::Encrypted(p))
-            if !crate::keystore::is_gnu_stub(params) && !p.data().is_empty() =>
-        {
-            return Ok((data, info));
-        }
-        _ => {}
+    if params.is_some_and(crate::keystore::has_local_secret) {
+        return Ok((data, info));
     }
     info.is_secret = false;
     Ok((Zeroizing::new(key.to_public_key().to_bytes()?), info))

@@ -204,6 +204,33 @@ restore() {
 }
 g --export-secret-subkeys "$fp" > partial.pgp
 restore --import partial.pgp
+secret_availability() {
+    restore -K "$fp" | awk -F: '$1 == "sec" || $1 == "ssb" {print $1, $15}'
+}
+printf 'sec #\nssb +\n' > expected
+secret_availability > actual
+cmp expected actual
+restore -K --fingerprint "$fp" > listing
+grep -q '^sec# ' listing
+grep -q '^ssb   ' listing
+cat > unexpected-pinentry <<'EOF'
+#!/bin/sh
+touch prompted
+echo OK
+while IFS= read -r command; do
+    case "$command" in
+        GETPIN) echo 'ERR 83886179 Operation cancelled'; exit 0 ;;
+        BYE) exit 0 ;;
+        *) echo OK ;;
+    esac
+done
+EOF
+chmod 700 unexpected-pinentry
+if PINENTRY_PROGRAM="$tmp/unexpected-pinentry" restore -bu "$fp" < clear > unavailable.sig; then
+    echo "Signed using an unavailable primary" >&2
+    exit 1
+fi
+[[ ! -e prompted && ! -s unavailable.sig ]]
 if TUMPA_PASSPHRASE=wrong restore -d public-message.gpg > plaintext; then
     echo "Decrypted with an incorrect subkey passphrase" >&2
     exit 1
@@ -215,6 +242,11 @@ restore --status-fd 1 --import secret.asc > status
 grep -q "IMPORT_OK 17 $fp" status
 restore --status-fd 1 --import partial.pgp > status
 grep -q "IMPORT_OK 16 $fp" status
+printf 'sec +\nssb +\n' > expected
+secret_availability > actual
+cmp expected actual
+restore -K --fingerprint "$fp" > listing
+grep -q '^sec   ' listing
 TUMPA_PASSPHRASE=$(< passphrase) restore -bu "$fp" < clear > restored.sig
 g --verify restored.sig clear
 TUMPA_PASSPHRASE=$(< passphrase) restore -d public-message.gpg | cmp clear -
@@ -226,12 +258,15 @@ g --passphrase-file mixed-pass --s2k-count 65536 -r "$fp" -ec < clear > mixed.gp
 "$tclig" --homedir "$tmp/no-keys" --batch --passphrase-file mixed-pass \
     -d mixed.gpg | cmp clear -
 [[ ! -e $tmp/no-keys/keys.db ]]
+cat mixed-pass mixed.gpg | "$tclig" --homedir "$tmp/no-keys" --batch \
+    --passphrase-fd 0 -d | cmp clear -
+[[ ! -e $tmp/no-keys/keys.db ]]
 TUMPA_PASSPHRASE=$(< passphrase) t -d mixed.gpg | cmp clear -
 t --list-only -d mixed.gpg 2> recipients
 grep -q 'encrypted with a passphrase' recipients
 grep -q 'public key is ' recipients
 for message in mixed.gpg public-message.gpg; do
-    if t --passphrase-file passphrase -d "$message" > plaintext; then
+    if TUMPA_PASSPHRASE=$(< passphrase) t --passphrase-file passphrase -d "$message" > plaintext; then
         echo "Unexpected success using the key password as a message password" >&2
         exit 1
     fi
@@ -249,6 +284,14 @@ grep -q '^\[GNUPG:\] GOODSIG ' status
 printf 'one\r\ntwo\r\n' > crlf
 g --s2k-count 65536 -c < crlf > binary.gpg
 t --passphrase-file passphrase -d binary.gpg | cmp crlf -
+
+echo "Sign with a local signing subkey while the primary is offline"
+g --quick-add-key "$fp" ed25519 sign 1d
+g --export-secret-subkeys "$fp" > signing-subkeys.pgp
+"$tclig" --homedir "$tmp/signing" --import signing-subkeys.pgp
+TUMPA_PASSPHRASE=$(< passphrase) "$tclig" --homedir "$tmp/signing" \
+    -bu "$fp" < clear > subkey.sig
+g --verify subkey.sig clear
 
 echo "Compare file inspection and filtered listings for revoked identities"
 g --quick-revoke-uid "$fp" 'Second user ID <second@example.invalid>'

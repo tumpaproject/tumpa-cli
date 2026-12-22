@@ -457,6 +457,12 @@ tclig -K --with-colons --fingerprint
 Both retain `tclig`'s colon output by default. A filtered listing with
 no matches exits with status 2.
 
+In a stored secret-key listing, field 15 of each `sec` and `ssb` record
+is `+` for local secret material or `#` when it is unavailable locally.
+For example, after importing a GnuPG subkey-only backup, `tclig -K
+--fingerprint` shows `sec#` for the offline primary and `ssb` for a local
+subkey. Importing the full backup restores the primary.
+
 ### Using a different keystore
 
 ```
