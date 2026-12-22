@@ -1,3 +1,10 @@
+//! SSH agent listeners and identity providers.
+//!
+//! [`run_agent`] serves OpenPGP and on-disk SSH keys. [`run_agent_with_piv`]
+//! additionally accepts local [`piv::Selection`]s. The combined agent uses
+//! [`crate::agent::run_agent_with_piv`] to share its credential cache and
+//! check both socket paths before it starts accepting clients.
+
 pub mod agent;
 mod cards;
 pub mod disk_keys;
@@ -11,27 +18,84 @@ pub const SSH_AGENT_RSA_SHA2_256: u32 = 2;
 pub const SSH_AGENT_RSA_SHA2_512: u32 = 4;
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 #[cfg(unix)]
 use ssh_agent_lib::agent::service_binding::{Binding, Listener};
 
+use crate::cache::CredentialCache;
 use agent::TumpaBackend;
 
-/// Run the SSH agent, listening on the given binding.
+/// Runs the SSH agent with PIV disabled.
+///
+/// # Errors
+///
+/// Returns an error if the requested endpoint cannot be bound or served.
+pub async fn run_agent(host: &str, keystore_path: Option<PathBuf>) -> Result<()> {
+    run_agent_with_piv(host, keystore_path, Vec::new()).await
+}
+
+/// Runs a Unix SSH agent with a caller-provided credential cache.
+///
+/// The caller controls cache expiry. This entry point leaves PIV disabled.
+///
+/// # Errors
+///
+/// Returns an error if the requested endpoint cannot be bound or served.
 #[cfg(unix)]
-pub async fn run_agent(
+pub async fn run_agent_with_cache(
+    host: &str,
+    keystore_path: Option<PathBuf>,
+    cache: Arc<Mutex<CredentialCache>>,
+) -> Result<()> {
+    let listener = bind_listener(host, &[], None)?;
+    serve(listener, TumpaBackend::with_cache(keystore_path, cache)).await
+}
+
+/// Runs the standalone agent with explicitly selected PIV keys.
+///
+/// On Unix, a nonempty selection requires a `unix://` binding. The agent
+/// reserves every selected fingerprint even when its token is absent.
+/// Local OpenPGP and disk keys with that fingerprint stay hidden.
+///
+/// # Errors
+///
+/// Returns an error for incompatible PIV bindings or listener failures.
+pub async fn run_agent_with_piv(
     host: &str,
     keystore_path: Option<PathBuf>,
     piv_keys: Vec<piv::Selection>,
 ) -> Result<()> {
-    let listener = bind_listener(host, &piv_keys)?;
-    serve(listener, TumpaBackend::new(keystore_path, piv_keys)).await
+    #[cfg(unix)]
+    let listener = bind_listener(host, &piv_keys, None)?;
+    #[cfg(windows)]
+    let listener = crate::agent::windows::PipeListener::bind(std::path::Path::new(host))?;
+    let cache = Arc::new(Mutex::new(CredentialCache::new()));
+    serve(
+        listener,
+        TumpaBackend::with_cache_and_piv(keystore_path, cache, piv_keys),
+    )
+    .await
 }
 
+/// Binds the SSH endpoint before the combined agent starts its accept loop.
+///
+/// The combined agent passes its already bound credential socket. Compare
+/// filesystem identities before handing the path to the binding library,
+/// which removes any existing Unix socket. Standalone callers pass `None`.
+///
+/// # Errors
+///
+/// Rejects invalid transports, credential socket aliases and non-socket
+/// destinations. Propagates metadata and bind failures.
 #[cfg(unix)]
-pub(crate) fn bind_listener(host: &str, piv_keys: &[piv::Selection]) -> Result<Listener> {
-    use std::os::unix::fs::FileTypeExt;
+pub(crate) fn bind_listener(
+    host: &str,
+    piv_keys: &[piv::Selection],
+    credential_socket: Option<&std::path::Path>,
+) -> Result<Listener> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     anyhow::ensure!(
         piv_keys.is_empty() || host.starts_with("unix://"),
@@ -52,11 +116,21 @@ pub(crate) fn bind_listener(host: &str, piv_keys: &[piv::Selection]) -> Result<L
     let listener = if let Binding::FilePath(path) = &binding {
         // service-binding unlinks an existing path before binding.
         match path.symlink_metadata() {
-            Ok(meta) => anyhow::ensure!(
-                meta.file_type().is_socket(),
-                "Refusing to replace non-socket {}",
-                path.display()
-            ),
+            Ok(meta) => {
+                anyhow::ensure!(
+                    meta.file_type().is_socket(),
+                    "Refusing to replace non-socket {}",
+                    path.display()
+                );
+                // Relative paths and symlinked parents can name the same socket.
+                if let Some(credential_socket) = credential_socket {
+                    let credential = credential_socket.metadata()?;
+                    anyhow::ensure!(
+                        (meta.dev(), meta.ino()) != (credential.dev(), credential.ino()),
+                        "SSH and credential sockets must be separate"
+                    );
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
@@ -64,6 +138,7 @@ pub(crate) fn bind_listener(host: &str, piv_keys: &[piv::Selection]) -> Result<L
         // mask before yielding to the runtime, including on bind failure.
         let old = unsafe { libc::umask(0o177) };
         let result = Listener::try_from(binding);
+        // SAFETY: restore the mode returned by the preceding umask call.
         unsafe { libc::umask(old) };
         result?
     } else {
@@ -80,16 +155,6 @@ pub(crate) fn bind_listener(host: &str, piv_keys: &[piv::Selection]) -> Result<L
 pub(crate) async fn serve(listener: Listener, backend: TumpaBackend) -> Result<()> {
     ssh_agent_lib::agent::bind(listener, backend).await?;
     Ok(())
-}
-
-#[cfg(windows)]
-pub async fn run_agent(
-    host: &str,
-    keystore_path: Option<PathBuf>,
-    piv_keys: Vec<piv::Selection>,
-) -> Result<()> {
-    let listener = crate::agent::windows::PipeListener::bind(std::path::Path::new(host))?;
-    serve(listener, TumpaBackend::new(keystore_path, piv_keys)).await
 }
 
 #[cfg(windows)]

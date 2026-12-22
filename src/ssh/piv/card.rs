@@ -16,6 +16,8 @@ use crate::pinentry::assuan::{run_pinentry, PromptOutcome};
 
 const MAX_RESPONSE: usize = 65536;
 
+/// Public slot data used to check the token again at signing time.
+/// An absent PIN policy means the token did not report a recognized value.
 #[derive(Clone)]
 pub(in crate::ssh) struct Key {
     pub slot: Slot,
@@ -54,6 +56,8 @@ impl Key {
         )
     }
 
+    /// Matches the slot, key and reported serial. Policies may change and
+    /// are read again from the current transaction before use.
     pub fn same_identity(&self, other: &Self) -> bool {
         self.slot == other.slot && self.serial == other.serial && self.public == other.public
     }
@@ -106,13 +110,30 @@ impl Transaction<'_> {
     }
 }
 
+/// A shared PC/SC connection retained across short transactions.
+///
+/// Only the token knows whether a PIN is verified. A successful signature
+/// tells discovery that switching applications could interrupt a session.
+/// A reset or fresh PIV SELECT clears that hint.
 #[derive(Default)]
 pub(in crate::ssh) struct Connection {
     card: Option<pcsc::Card>,
     selected: bool,
+    signed_since_select: bool,
 }
 
 impl Connection {
+    /// Reports whether a listing should avoid interrupting PIV PIN ONCE.
+    /// Consult this after reading the slots so resets have been observed.
+    pub fn preserve_session(&self) -> bool {
+        self.signed_since_select
+    }
+
+    /// Opens a shared connection lazily. Each instance belongs to one reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns PC/SC context or connection errors.
     pub fn connect(&mut self, reader: &CStr) -> Result<()> {
         if self.card.is_none() {
             let context = pcsc::Context::establish(pcsc::Scope::User)?;
@@ -123,6 +144,12 @@ impl Connection {
         Ok(())
     }
 
+    /// Reads and validates the public key in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unreadable or unsupported keys and disagreements between
+    /// the slot metadata and certificate.
     pub fn read(&mut self, slot: Slot) -> Result<Key> {
         read_key(&self.begin()?, slot)
     }
@@ -149,6 +176,7 @@ impl Connection {
             self.selected = status == piv::SW_OK && version.len() == 3;
         }
         if !self.selected {
+            self.signed_since_select = false;
             let (status, _) = tx.exchange(&piv::select_full())?;
             ensure!(
                 status == piv::SW_OK,
@@ -253,6 +281,8 @@ fn read_key(tx: &Transaction<'_>, slot: Slot) -> Result<Key> {
     })
 }
 
+/// Checks whether a PIN prompt is appropriate without consuming a retry.
+/// For an unknown policy, call only after the card refused the operation.
 fn needs_pin(tx: &Transaction<'_>, key: &Key) -> Result<bool> {
     if key.pin == Some(PinPolicy::Never)
         || (key.slot == Slot::CardAuthentication && key.pin == Some(PinPolicy::Default))
@@ -289,22 +319,36 @@ fn prompt(key: &Key, retry: bool) -> Result<Zeroizing<String>> {
 }
 
 impl Connection {
+    /// Signs an SSH payload and verifies the result against the selected key.
+    ///
+    /// # Errors
+    ///
+    /// Returns transport, key mismatch, PIN, touch or signature errors.
+    /// A transport error drops the connection for the next request. The
+    /// current request is never replayed automatically.
     pub fn sign(&mut self, reader: &CStr, key: &Key, data: &[u8]) -> Result<ssh_key::Signature> {
         self.connect(reader)?;
-        self.sign_digest(key, &Sha256::digest(data).into())
+        let signature = self
+            .sign_digest(key, &Sha256::digest(data).into())
             .inspect_err(|e| {
                 if e.is::<pcsc::Error>() {
                     *self = Self::default();
                 }
-            })
+            })?;
+        self.signed_since_select = true;
+        Ok(signature)
     }
 
+    /// Requests a signature with at most one PIN submission. An empty
+    /// authorization refusal can mean a missing PIN or an expired touch.
+    /// For an unknown policy, only a new local prompt can authorize a retry.
     fn request_signature(&mut self, expected: &Key, digest: &[u8; 32]) -> Result<(u16, Vec<u8>)> {
         let tx = self.begin()?;
         let key = expected.check(&tx)?;
-        // A certificate-only 9E key can sign even when the shared PIN is blocked.
-        let unknown_9e = key.slot == Slot::CardAuthentication && key.pin.is_none();
-        if unknown_9e {
+        // Any slot can have a custom NEVER policy. Without metadata let
+        // the token decide before querying the shared PIN retry counter.
+        let unknown_policy = key.pin.is_none();
+        if unknown_policy {
             let (status, data) = tx.sign(&key, digest)?;
             let offer_retry = status == piv::SW_SECURITY_NOT_SATISFIED
                 && data.is_empty()
@@ -315,14 +359,17 @@ impl Connection {
         } else if !needs_pin(&tx, &key)? {
             return tx.sign(&key, digest);
         }
+        // Release the PC/SC transaction while the user decides. Another
+        // application can select the card or the user can replace it.
         drop(tx);
-        let pin = prompt(&key, unknown_9e)?;
+        let pin = prompt(&key, unknown_policy)?;
         let verify = Zeroizing::new(
             piv::verify_pin(pin.as_bytes())
                 .map_err(|_| anyhow::anyhow!("PIV PIN must be 6–8 bytes"))?,
         );
         drop(pin);
         let tx = self.begin()?;
+        // Revalidate inside the same transaction that will send VERIFY.
         let key = expected.check(&tx)?;
         match tx.exchange(&verify)?.0 {
             piv::SW_OK => {}

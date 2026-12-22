@@ -106,6 +106,15 @@ the token's verification state. A rejected PIN consumes a retry. The
 agent fails that request without resubmitting the PIN. Check the local
 agent log before trying again.
 
+If the token reports no PIN policy, Tumpa first asks it to sign.
+Some keys allow this even if the shared PIN is blocked. A refusal
+can mean that a PIN is required or that a touch timed out. In that
+case the local PIN dialog may offer one retry. Cancel if you did
+not request the signature.
+
+For details, see [reader and PIN lifetime](adr/0013-ssh-reader-lifecycle.md)
+and [PIV key selection and authorization](adr/0014-piv-ssh-authorization.md).
+
 A touch authorizes a key operation. The agent cannot establish the
 remote command, destination or purpose of a signature from the request.
 Touch notifications are best effort. Decline unexpected requests.

@@ -9,9 +9,9 @@ pub fn default_socket_path() -> Result<PathBuf> {
     Ok(home.join(".tumpa").join("agent.sock"))
 }
 
-/// Default SSH agent socket path.
-/// Linux: /run/user/<UID>/tcli-ssh.sock
-/// macOS / fallback: ~/.tumpa/tcli-ssh.sock
+/// Returns the SSH socket path under `/run/user/<UID>` when available.
+/// Otherwise uses `~/.tumpa/tcli-ssh.sock`, falling back to `/tmp` if
+/// the home directory cannot be determined.
 pub fn default_ssh_socket_path() -> Result<String> {
     let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
     let dir = if std::path::Path::new(&runtime).exists() {

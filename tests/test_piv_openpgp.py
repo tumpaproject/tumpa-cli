@@ -101,6 +101,69 @@ class DualReader(Reader):
         return rsa_signature(grip, cmd[5 : 5 + cmd[4]]) + OK
 
 
+def check_pin_eviction(env, card):
+    # Count local PIN prompts, including after a discovery failure loses
+    # the public snapshot and the reader subsequently disappears.
+    env = env.copy()
+    env.pop("TUMPA_PASSPHRASE")
+    helper = Path("openpgp-pinentry").resolve()
+    helper.write_text(
+        """#!/bin/sh
+echo OK
+while read -r line; do
+    case "$line" in
+        GETPIN) echo prompt >> pgp-prompts; echo 'D wrongpin' ;;
+        BYE) exit ;;
+    esac
+    echo OK
+done
+"""
+    )
+    helper.chmod(0o700)
+    env["PINENTRY_PROGRAM"] = str(helper)
+    with agent(env, "ssh-agent"):
+        run("ssh-add", "-T", "login.pub", "login.pub")
+        prompts = Path("pgp-prompts")
+        assert prompts.read_text().splitlines() == ["prompt"]
+        card.mode = "read-failure"
+        run("ssh-add", "-L", success=False)
+        card.mode = ""
+        card.path.rename("absent")
+        run("ssh-add", "-L", success=False)
+        Path("absent").rename(card.path)
+        run("ssh-add", "-T", "login.pub")
+        assert prompts.read_text().splitlines() == ["prompt", "prompt"]
+
+
+def check_slot_changes(env, card):
+    full = card.fingerprints
+    empty = full[:40] + bytes(20)
+    card.fingerprints = empty
+    with agent(env, "ssh-agent", "--piv-key", "9a=" + card.fingerprint()):
+        assert b"ssh-rsa" not in run("ssh-add", "-L")
+        card.fingerprints = full
+        assert b"ssh-rsa" in run("ssh-add", "-L")
+        card.fingerprints = empty
+        assert b"ssh-rsa" not in run("ssh-add", "-L")
+
+        # A signing miss must also refresh the slot during a PIV session.
+        run("ssh-add", "-T", "piv.pub")
+        card.fingerprints = full
+        run("ssh-add", "-T", "login.pub", "piv.pub")
+        card.fingerprints = empty
+        run("ssh-add", "-T", "login.pub", success=False)
+        assert b"ssh-rsa" not in run("ssh-add", "-L")
+        card.fingerprints = full
+        run("ssh-add", "-T", "login.pub")
+        # A reset ends the PIN ONCE session. The next listing must read
+        # the OpenPGP slot even if the PIV identity and reader did not change.
+        run("ssh-add", "-T", "piv.pub")
+        card.fingerprints = empty
+        card.mode = "reset"
+        assert b"ssh-rsa" not in run("ssh-add", "-L")
+        card.fingerprints = full
+
+
 def exercise(home):
     for key in list(os.environ):
         if key.startswith("GIT_"):
@@ -152,6 +215,8 @@ def exercise(home):
             assert b"ssh-rsa" not in run("ssh-add", "-L")
             card.mode = ""
             run("ssh-add", "-T", "login.pub")
+        check_slot_changes(env, card)
+        check_pin_eviction(env, card)
         card.shutdown()
 
 

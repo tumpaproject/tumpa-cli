@@ -305,6 +305,17 @@ def exercise(home):
     assert b"--ssh" in run(
         TCLI, "agent", "--piv-key", selection, env=env, success=False
     )
+    # The credential listener is already bound when the SSH listener starts.
+    Path("alias").symlink_to(home / ".tumpa", target_is_directory=True)
+    for path in (
+        home / ".tumpa/agent.sock",
+        ".tumpa/agent.sock",
+        home / "alias/agent.sock",
+    ):
+        error = run(
+            TCLI, "agent", "--ssh", "-H", f"unix://{path}", env=env, success=False
+        )
+        assert b"sockets must be separate" in error
     for a.mode in ("invalid", "rsa"):
         piv("status", "9a", success=False)
     a.mode = ""
@@ -337,15 +348,18 @@ def exercise(home):
         reject(public, 2)
         assert not Path("prompts").exists() and a.verifies == a.signatures == 0
         run("ssh-add", "-T", "a.pub")
+        # Without metadata, the first command asks the token to sign. Only
+        # an authorization refusal can lead to a user-approved second try.
+        assert (a.signatures, a.verifies) == (2, 1)
         a.metadata = True
         a.cert = None
         run("ssh-add", "-l")
         run("ssh-add", "-T", "a.pub")
-        assert (a.verifies, a.signatures) == (1, 2), (a.verifies, a.signatures)
+        assert (a.verifies, a.signatures) == (1, 3), (a.verifies, a.signatures)
         for mode in ("timeout", "wrong-key", "malformed"):
             a.mode = mode
             reject(public)
-        assert a.signatures == 5 and a.verifies == 1
+        assert a.signatures == 6 and a.verifies == 1
         a.mode = "reset"
         Path("pin").write_text("cancel\n")
         reject(public)
@@ -435,9 +449,9 @@ def exercise(home):
         reader.server_close()
 
 
-def card_authentication(home):
+def certificate_only(home, slot):
     env = setup(home)
-    with Reader(home / "A", 0x9E, 30) as card:
+    with Reader(home / "A", slot, 30) as card:
         card.metadata = False
         card.cert = certificate(card.key)
         card.policies = b"\x01\x01"
@@ -446,7 +460,7 @@ def card_authentication(home):
         pin = Path("pin")
         prompts = Path("prompts")
         pin.write_text("cancel\n")
-        with agent(env, "ssh-agent", "--piv-key", "9E=" + card.fingerprint()):
+        with agent(env, "ssh-agent", "--piv-key", f"{slot:02X}=" + card.fingerprint()):
             run("ssh-add", "-T", "auth.pub")
             assert card.pin_checks == 0 and not prompts.exists()
 
@@ -480,9 +494,29 @@ def card_authentication(home):
         card.shutdown()
 
 
+def move_reader(home):
+    env = setup(home)
+    with Reader(home / "A", 0x9A, 40) as card:
+        card.policies = b"\x01\x01"
+        Path("key.pub").write_bytes(card.public() + b"\n")
+        with agent(env, "ssh-agent", "--piv-key", "9a=" + card.fingerprint()):
+            assert card.public() in run("ssh-add", "-L")
+            card.path.rename("B")
+            # A direct request must find B even without an intervening listing.
+            run("ssh-add", "-T", "key.pub")
+            assert card.signatures == 1
+            Path("B").rename("absent")
+            reject(card.public())
+            assert card.signatures == 1
+        card.shutdown()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(tmp))
+    for slot in (0x9A, 0x9E):
+        with tempfile.TemporaryDirectory() as tmp:
+            certificate_only(Path(tmp), slot)
     with tempfile.TemporaryDirectory() as tmp:
-        card_authentication(Path(tmp))
+        move_reader(Path(tmp))
     print("PIV status, export, standalone and combined agents: OK")

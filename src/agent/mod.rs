@@ -38,7 +38,31 @@ pub(crate) use client::request;
 /// ssh-agent — security relies on Unix file permissions, not on
 /// protocol-level authentication. Passphrases are transmitted in
 /// base64 encoding (not encrypted) over the socket.
+///
+/// # Errors
+///
+/// Returns an error if either requested endpoint cannot be created or bound.
 pub async fn run_agent(
+    ssh: bool,
+    ssh_host: Option<String>,
+    cache_ttl: u64,
+    keystore_path: Option<PathBuf>,
+) -> Result<()> {
+    run_agent_with_piv(ssh, ssh_host, cache_ttl, keystore_path, Vec::new()).await
+}
+
+/// Runs the unified agent with explicitly selected PIV keys.
+///
+/// The credential listener is bound first so Unix can compare its device
+/// and inode with any existing SSH socket. A failed SSH bind stops startup.
+/// The cache sweep uses `cache_ttl` in seconds. PIV verification lives on
+/// the token and is independent of the credential cache.
+///
+/// # Errors
+///
+/// Returns an error for PIV without SSH, incompatible endpoints, or failure
+/// to create or bind either listener.
+pub async fn run_agent_with_piv(
     ssh: bool,
     ssh_host: Option<String>,
     cache_ttl: u64,
@@ -94,19 +118,18 @@ pub async fn run_agent(
                 Some(host) => host,
                 None => format!("unix://{}", default_ssh_socket_path()?),
             };
-            anyhow::ensure!(
-                host.strip_prefix("unix://").map(std::path::Path::new) != Some(&socket_path),
-                "SSH and credential sockets must be separate"
-            );
-            crate::ssh::bind_listener(&host, &piv_keys)?
+            crate::ssh::bind_listener(&host, &piv_keys, Some(&socket_path))?
         };
         #[cfg(windows)]
         let ssh_listener = {
             let host = ssh_host.map(Ok).unwrap_or_else(default_ssh_socket_path)?;
             windows::PipeListener::bind(std::path::Path::new(&host))?
         };
-        let backend =
-            crate::ssh::agent::TumpaBackend::with_cache(keystore_path, cache.clone(), piv_keys);
+        let backend = crate::ssh::agent::TumpaBackend::with_cache_and_piv(
+            keystore_path,
+            cache.clone(),
+            piv_keys,
+        );
         tokio::spawn(async move {
             if let Err(e) = crate::ssh::serve(ssh_listener, backend).await {
                 eprintln!("SSH agent error: {}", e);

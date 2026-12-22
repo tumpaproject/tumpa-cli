@@ -8,6 +8,9 @@ commit history.
 
 ### Added
 
+- On Linux and macOS, the SSH agent can serve selected YubiKey PIV
+  P-256 keys. Use `tcli piv status` and `tcli piv ssh-export` to inspect
+  an existing key. See [PIV over SSH](docs/ssh-piv.md) for setup.
 - `just deb` builds `tumpa-cli` and `tpass` Debian packages. The first
   registers `tclig` for `gpg` and `gpg2`; the second requires the matching
   `tumpa-cli` version and registers `tpass` for `pass`. See the
@@ -21,6 +24,10 @@ commit history.
 
 ### Fixed
 
+- The SSH agent checks reader presence before direct signing and clears
+  cached OpenPGP PINs when it loses track of an authentication slot.
+  The combined agent rejects alternate paths to its credential socket
+  when binding the SSH listener.
 - `tclig --verify SIGNATURE FILE` now checks the named data file.
   An unknown signer returns exit status 2 and still emits `NO_PUBKEY`.
   Git's `--verify SIGNATURE -` continues to read stdin.

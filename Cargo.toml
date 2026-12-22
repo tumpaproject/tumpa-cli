@@ -14,6 +14,8 @@ include = [
     "contrib/**",
     "tests/**/*.rs",
     "tests/**/*.sh",
+    "tests/test_piv_*.py",
+    "tests/piv_pcsc.c",
     "tests/keys/*.asc",
     "tests/keys/*.pub",
     "Cargo.toml",

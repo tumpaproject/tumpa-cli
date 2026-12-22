@@ -648,8 +648,10 @@ The agent serves authentication subkeys as SSH identities:
 PIV supports ECDSA P-256 (`ecdsa-sha2-nistp256`). The token enforces
 its PIN and touch policies.
 
-See [ADR 0001](docs/adr/0001-ssh-agent-support.md) for the full
-architectural rationale and algorithm details.
+See [ADR 0001](docs/adr/0001-ssh-agent-support.md) for the SSH algorithms,
+[ADR 0013](docs/adr/0013-ssh-reader-lifecycle.md) for reader discovery and
+PIN lifetime, and [ADR 0014](docs/adr/0014-piv-ssh-authorization.md) for
+PIV key selection and authorization.
 
 ## How it works with bump-tag
 

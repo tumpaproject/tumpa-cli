@@ -1,4 +1,9 @@
-//! Locally selected PIV identities. SSH clients can request signatures, never add slots.
+//! Local selection and inspection of existing PIV ECDSA P-256 keys.
+//!
+//! Use [`status`] to inspect a slot and [`export`] to print its OpenSSH key.
+//! Both operations read public data without requesting a PIN. Only the local
+//! agent configuration can add a [`Selection`]. SSH clients can list the
+//! resulting identities and request signatures.
 
 mod card;
 
@@ -12,12 +17,33 @@ use ssh_key::{Fingerprint, HashAlg, PublicKey};
 
 pub(super) use card::{Connection, Key};
 
+/// A PIV slot paired with its OpenSSH SHA-256 fingerprint.
+///
+/// Parse `SLOT=SHA256:FINGERPRINT` using [`str::parse`]. The slot identifies
+/// where to look on each token. The fingerprint identifies the key even when
+/// multiple tokens use the same slot. A selection reserves the fingerprint
+/// for PIV for the lifetime of the agent.
+///
+/// # Examples
+///
+/// ```
+/// use tumpa_cli::ssh::piv::Selection;
+///
+/// let key = "9A=SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+/// assert!(key.parse::<Selection>().is_ok());
+/// assert!("9A".parse::<Selection>().is_err());
+/// ```
 #[derive(Clone, Debug)]
 pub struct Selection {
     slot: Slot,
     fingerprint: Fingerprint,
 }
 
+/// Parses a two-digit hexadecimal PIV key slot, ignoring letter case.
+///
+/// # Errors
+///
+/// Rejects values outside `9A`, `9C`, `9D`, `9E` and `82` through `95`.
 pub fn parse_slot(s: &str) -> Result<Slot> {
     let id = u8::from_str_radix(s, 16).context("expected a hexadecimal PIV slot")?;
     Slot::all()
@@ -27,6 +53,11 @@ pub fn parse_slot(s: &str) -> Result<Slot> {
         .context("expected a PIV key slot: 9A, 9C, 9D, 9E or 82–95")
 }
 
+/// Parses the fingerprint printed by `ssh-keygen -lf` with SHA-256.
+///
+/// # Errors
+///
+/// Rejects malformed fingerprints and other hash algorithms.
 pub fn parse_fingerprint(s: &str) -> Result<Fingerprint> {
     s.parse::<Fingerprint>()
         .ok()
@@ -92,6 +123,12 @@ fn inspect(slot: Slot) -> Result<Vec<Key>> {
     Ok(keys)
 }
 
+/// Prints public key information for every readable token in the given slot.
+/// Missing policy metadata is reported as unknown.
+///
+/// # Errors
+///
+/// Fails if readers cannot be enumerated or no supported key can be read.
 pub fn status(slot: Slot) -> Result<()> {
     let keys = inspect(slot)?;
     println!(
@@ -104,6 +141,12 @@ pub fn status(slot: Slot) -> Result<()> {
     Ok(())
 }
 
+/// Prints one OpenSSH public key, optionally filtering by fingerprint.
+///
+/// # Errors
+///
+/// Fails if inspection fails, the selection is absent or ambiguous, or the
+/// key cannot be encoded. No key is printed until the match is unique.
 pub fn export(slot: Slot, fingerprint: Option<Fingerprint>) -> Result<()> {
     let mut keys = inspect(slot)?
         .into_iter()
@@ -120,6 +163,7 @@ pub fn export(slot: Slot, fingerprint: Option<Fingerprint>) -> Result<()> {
     Ok(())
 }
 
+/// Fixed selections and the distinct slots that discovery must inspect.
 pub(super) struct Provider {
     selections: Vec<Selection>,
     slots: Vec<Slot>,
@@ -136,6 +180,8 @@ impl Provider {
         Self { selections, slots }
     }
 
+    /// Checks configured fingerprints independently of connected readers.
+    /// This keeps a duplicate software key hidden when a token disappears.
     pub fn reserves(&self, key: &KeyData) -> bool {
         if self.selections.is_empty() {
             return false;
@@ -144,6 +190,8 @@ impl Provider {
         self.selections.iter().any(|s| s.fingerprint == fingerprint)
     }
 
+    /// Reads each configured slot once per reader. A transport failure
+    /// discards the partial result because the token may have changed.
     pub fn discover(&self, reader: &CStr, connection: &mut Connection) -> Vec<Key> {
         if self.slots.is_empty() {
             return Vec::new();

@@ -1,3 +1,9 @@
+//! Routes SSH requests to the matching card, keystore entry or disk key.
+//!
+//! Each client receives a backend clone. Sessions share the reader registry
+//! and credential cache. Blocking tasks keep PC/SC, pinentry and disk I/O
+//! off the runtime workers handling other clients.
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -11,12 +17,15 @@ use ssh_key::{Algorithm, Signature};
 
 use crate::cache::CredentialCache;
 use crate::pinentry;
-use crate::ssh::cards::{Cards, Key, OpenPgp};
+use crate::ssh::cards::{Cards, Key, OpenPgp, Reader};
 use crate::ssh::disk_keys::{self, DiskKey};
 use crate::ssh::piv;
 use crate::store;
 
 /// SSH identities from OpenPGP, selected PIV slots, and OpenSSH files.
+///
+/// Discovery runs on demand. Cloning the backend preserves the per-reader
+/// operation locks, including while another client waits for a touch.
 #[derive(Clone)]
 pub struct TumpaBackend {
     keystore_path: Option<PathBuf>,
@@ -25,17 +34,18 @@ pub struct TumpaBackend {
 }
 
 impl TumpaBackend {
-    pub fn new(keystore_path: Option<PathBuf>, piv_keys: Vec<piv::Selection>) -> Self {
-        Self::with_cache(
-            keystore_path,
-            Arc::new(Mutex::new(CredentialCache::new())),
-            piv_keys,
-        )
+    /// Creates an SSH backend with a private cache and PIV disabled.
+    pub fn new(keystore_path: Option<PathBuf>) -> Self {
+        Self::with_cache(keystore_path, Arc::new(Mutex::new(CredentialCache::new())))
     }
 
-    /// Create a backend with a shared credential cache.
-    /// Used when the SSH agent runs alongside the GPG cache agent.
-    pub fn with_cache(
+    /// Creates a backend with a shared credential cache and PIV disabled.
+    pub fn with_cache(keystore_path: Option<PathBuf>, cache: Arc<Mutex<CredentialCache>>) -> Self {
+        Self::with_cache_and_piv(keystore_path, cache, Vec::new())
+    }
+
+    /// Builds the backend after the listener has enforced the PIV transport rules.
+    pub(crate) fn with_cache_and_piv(
         keystore_path: Option<PathBuf>,
         cache: Arc<Mutex<CredentialCache>>,
         piv_keys: Vec<piv::Selection>,
@@ -48,10 +58,15 @@ impl TumpaBackend {
         }
     }
 
-    fn refresh_card_identities(&self) {
-        if let Err(e) = self.cards.refresh(self.keystore_path.as_ref(), &self.cache) {
-            log::warn!("SSH card discovery: {e:#}");
-        }
+    /// A missing PC/SC service must leave unrelated software keys usable.
+    /// The caller still enforces PIV reservations on an empty result.
+    fn card_targets(&self, requested: Option<&KeyData>) -> Vec<(Arc<Reader>, Key)> {
+        self.cards
+            .targets(self.keystore_path.as_ref(), &self.cache, requested)
+            .unwrap_or_else(|e| {
+                log::warn!("SSH card discovery: {e:#}");
+                Vec::new()
+            })
     }
 
     fn scan_disk_keys(&self) -> Vec<DiskKey> {
@@ -84,11 +99,7 @@ impl Session for TumpaBackend {
 
 impl TumpaBackend {
     fn identities(&self) -> Vec<Identity> {
-        self.refresh_card_identities();
-        let cards = self.cards.targets().unwrap_or_else(|e| {
-            log::error!("Card identities: {e:#}");
-            Vec::new()
-        });
+        let cards = self.card_targets(None);
         let mut identities = Vec::new();
 
         // Software key identities from keystore
@@ -158,6 +169,11 @@ impl TumpaBackend {
         identities
     }
 
+    /// Resolves the reader before signing, including for direct requests
+    /// that arrive without an earlier identity listing.
+    ///
+    /// Once dispatched, a card result is final. Retrying on another reader
+    /// or in software could repeat an operation after a timeout or cancel.
     fn sign_request(&self, request: SignRequest) -> Result<Signature, AgentError> {
         log::debug!("sign request for pubkey {:?}", request.pubkey.algorithm());
 
@@ -173,22 +189,10 @@ impl TumpaBackend {
             return Err(AgentError::Failure);
         }
 
-        let find = || {
-            self.cards
-                .targets()
-                .map(|keys| {
-                    keys.into_iter()
-                        .find(|(_, key)| key.identity().pubkey == request.pubkey)
-                })
-                .map_err(|_| AgentError::Failure)
-        };
-        let target = match find()? {
-            Some(target) => Some(target),
-            None => {
-                self.refresh_card_identities();
-                find()?
-            }
-        };
+        let target = self
+            .card_targets(Some(&request.pubkey))
+            .into_iter()
+            .find(|(_, key)| key.identity().pubkey == request.pubkey);
         if let Some((reader, key)) = target {
             let mut connection = reader.operation.lock().map_err(|_| AgentError::Failure)?;
             return match key {
@@ -200,7 +204,7 @@ impl TumpaBackend {
                     }),
                 Key::OpenPgp(key, _) => {
                     *connection = piv::Connection::default();
-                    self.sign_with_card(&reader.name, &key, &request)
+                    self.sign_with_card(&reader, &key, &request)
                 }
             };
         }
@@ -259,10 +263,12 @@ impl TumpaBackend {
 impl TumpaBackend {
     /// Sign an SSH authentication request using a hardware OpenPGP card.
     ///
-    /// Only prompt again when the card reports remaining attempts.
+    /// Only prompt again when the card reports remaining attempts. An
+    /// environment PIN cannot change between attempts. Other errors make
+    /// the slot uncertain, so discard the snapshot and its cached PIN.
     fn sign_with_card(
         &self,
-        reader: &std::ffi::CStr,
+        reader: &Reader,
         key: &OpenPgp,
         request: &SignRequest,
     ) -> Result<Signature, AgentError> {
@@ -310,32 +316,31 @@ impl TumpaBackend {
                 })?
             };
 
-            match key.authenticate(reader, &pin, &sign_data.algorithm, &sign_data.data) {
+            match key.authenticate(&reader.name, &pin, &sign_data.algorithm, &sign_data.data) {
                 Ok(raw_sig) => {
                     let signature = self.card_sig_to_ssh(&request.pubkey, &raw_sig, &sign_data)?;
-                    if let Ok(mut cache) = self.cache.lock() {
-                        cache.store(card_ident, pin);
+                    if let Err(e) = reader.remember_pin(key, pin, &self.cache) {
+                        log::warn!("Cannot cache OpenPGP PIN: {e:#}");
                     }
                     return Ok(signature);
                 }
                 Err(e) => {
                     log::error!("OpenPGP authentication failed: {e:#}");
-                    let Some(openpgp_card::Error::CardStatus(status)) = e.downcast_ref() else {
-                        break;
-                    };
-                    if matches!(
-                        status,
-                        StatusBytes::PasswordNotChecked(_)
-                            | StatusBytes::AuthenticationMethodBlocked
-                    ) {
+                    if let Some(openpgp_card::Error::CardStatus(StatusBytes::PasswordNotChecked(
+                        remaining,
+                    ))) = e.downcast_ref()
+                    {
                         self.cache
                             .lock()
                             .map_err(|_| AgentError::Failure)?
                             .remove(card_ident);
-                    }
-                    if !matches!(status, StatusBytes::PasswordNotChecked(1..))
-                        || std::env::var_os("TUMPA_PASSPHRASE").is_some()
-                    {
+                        if *remaining == 0 || std::env::var_os("TUMPA_PASSPHRASE").is_some() {
+                            break;
+                        }
+                    } else {
+                        reader
+                            .clear_openpgp(&self.cache)
+                            .map_err(|_| AgentError::Failure)?;
                         break;
                     }
                 }
