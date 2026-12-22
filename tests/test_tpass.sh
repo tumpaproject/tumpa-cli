@@ -90,6 +90,10 @@ pass_test() {
     fi
 }
 
+fails() {
+    ! "$@"
+}
+
 pass_test_output() {
     local name="$1"
     local expected="$2"
@@ -149,7 +153,7 @@ fi
 
 echo ""
 echo "[5] Generate with no symbols"
-pass_test "generate no-symbols" "$TPASS" generate -n -f test/gen-nosym 16
+pass_test "PassFF generate no-symbols" "$TPASS" generate -n -- /test/gen-nosym 16
 echo -n "  show gen-nosym (alphanumeric) ... "
 NOSYM_PASS=$("$TPASS" show test/gen-nosym 2>/dev/null)
 if echo "$NOSYM_PASS" | grep -qP '^[a-zA-Z0-9]+$'; then
@@ -185,45 +189,37 @@ echo ""
 echo "[8] Nested paths"
 pass_test "insert nested" sh -c "echo 'deep' | '$TPASS' insert -m a/b/c/deep"
 pass_test_output "show nested" "deep" "$TPASS" show a/b/c/deep
+pass_test_output "PassFF lookup" "deep" "$TPASS" show -- /a/b/c/deep
 
 echo ""
 echo "[9] Path and symlink safety"
 printf '%s\n' "$KEY_FP" > "$OUTSIDE_DIR/.gpg-id"
-echo -n "  reject absolute path escape ... "
-if ! sh -c "echo 'escaped' | '$TPASS' insert -m '$OUTSIDE_DIR/abs-escape'" >/dev/null 2>&1 \
-    && [[ ! -e "$OUTSIDE_DIR/abs-escape.gpg" ]]; then
-    echo "OK"
-    PASS_COUNT=$((PASS_COUNT + 1))
-else
-    echo "FAIL"
-    FAIL_COUNT=$((FAIL_COUNT + 1))
-fi
+pass_test "PassFF insert" "$TPASS" insert -m -- "$OUTSIDE_DIR/entry" <<< 'contained'
+pass_test_output "read relative to store" "contained" \
+    "$TPASS" show "${OUTSIDE_DIR#/}/entry"
+pass_test "no absolute write" test ! -e "$OUTSIDE_DIR/entry.gpg"
+pass_test "reject parent traversal" fails \
+    "$TPASS" insert -m -- /../outside/escape <<< 'blocked'
+pass_test "no parent write" test ! -e "$OUTSIDE_DIR/escape.gpg"
+pass_test "reject second leading slash" fails "$TPASS" show -- //a/b/c/deep
+pass_test "reject insert at root" fails "$TPASS" insert -m -- / <<< 'blocked'
+pass_test "reject generate at root" fails "$TPASS" generate -- / 16
 
 mkdir -p "$PASSWORD_STORE_DIR/safe"
 pass_test "insert symlink target" sh -c "echo 'symlink-secret' | '$TPASS' insert -m safe/real"
 mv "$PASSWORD_STORE_DIR/safe/real.gpg" "$OUTSIDE_DIR/real.gpg"
 ln -s "$OUTSIDE_DIR/real.gpg" "$PASSWORD_STORE_DIR/safe/link.gpg"
-echo -n "  reject symlinked file read ... "
-if ! "$TPASS" show safe/link >/dev/null 2>&1; then
-    echo "OK"
-    PASS_COUNT=$((PASS_COUNT + 1))
-else
-    echo "FAIL"
-    FAIL_COUNT=$((FAIL_COUNT + 1))
-fi
+pass_test "reject symlinked file read" fails "$TPASS" show safe/link
+pass_test "reject PassFF symlink read" fails "$TPASS" show -- /safe/link
 
 mkdir -p "$OUTSIDE_DIR/symlink-dir"
 printf '%s\n' "$KEY_FP" > "$OUTSIDE_DIR/symlink-dir/.gpg-id"
 ln -s "$OUTSIDE_DIR/symlink-dir" "$PASSWORD_STORE_DIR/linkdir"
-echo -n "  reject symlinked directory write ... "
-if ! sh -c "echo 'blocked' | '$TPASS' insert -m linkdir/entry" >/dev/null 2>&1 \
-    && [[ ! -e "$OUTSIDE_DIR/symlink-dir/entry.gpg" ]]; then
-    echo "OK"
-    PASS_COUNT=$((PASS_COUNT + 1))
-else
-    echo "FAIL"
-    FAIL_COUNT=$((FAIL_COUNT + 1))
-fi
+pass_test "reject symlinked directory write" fails \
+    "$TPASS" insert -m linkdir/entry <<< 'blocked'
+pass_test "reject PassFF symlink write" fails \
+    "$TPASS" insert -m -- /linkdir/entry <<< 'blocked'
+pass_test "no symlink write" test ! -e "$OUTSIDE_DIR/symlink-dir/entry.gpg"
 
 echo ""
 echo "[10] Edit"
@@ -259,6 +255,7 @@ else
     echo "FAIL"
     FAIL_COUNT=$((FAIL_COUNT + 1))
 fi
+pass_test_output "PassFF root listing" "$LS_OUTPUT" "$TPASS" show -- /
 
 echo ""
 echo "[14] Find"

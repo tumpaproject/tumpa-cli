@@ -2,7 +2,7 @@ use anyhow::Result;
 
 use crate::util::{clip, config, crypto, tree};
 
-use super::init::{check_sneaky_paths, checked_passfile_path, checked_store_path};
+use super::init::{checked_entry, checked_store_path};
 
 /// `tpass [show] [--clip[=N],-c[N]] [--qrcode[=N],-q[N]] [pass-name]`
 pub fn cmd_show(
@@ -13,11 +13,14 @@ pub fn cmd_show(
     let prefix = config::store_dir();
 
     let path = path.unwrap_or("");
-    if !path.is_empty() {
-        check_sneaky_paths(&[path])?;
+    if path.is_empty() || path == "/" {
+        if !prefix.is_dir() {
+            anyhow::bail!("Error: password store is empty. Try \"tpass init\".");
+        }
+        return tree::show_tree(&prefix, "Password Store");
     }
 
-    let passfile = checked_passfile_path(&prefix, path)?;
+    let (path, passfile) = checked_entry(&prefix, path)?;
     let dir_path = checked_store_path(&prefix, path)?;
 
     if passfile.is_file() {
@@ -46,14 +49,7 @@ pub fn cmd_show(
             print!("{}", content);
         }
     } else if dir_path.is_dir() {
-        let header = if path.is_empty() {
-            "Password Store".to_string()
-        } else {
-            path.trim_end_matches('/').to_string()
-        };
-        tree::show_tree(&dir_path, &header)?;
-    } else if path.is_empty() {
-        anyhow::bail!("Error: password store is empty. Try \"tpass init\".");
+        tree::show_tree(&dir_path, path)?;
     } else {
         anyhow::bail!("Error: {} is not in the password store.", path);
     }

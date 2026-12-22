@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use crate::util::{clip, config, crypto, git};
 
-use super::init::{check_sneaky_paths, checked_passfile_path, get_recipients};
+use super::init::{checked_entry, get_recipients};
 use super::insert::yesno;
 
 /// `tpass generate [--no-symbols,-n] [--clip,-c] [--qrcode,-q] [--in-place,-i | --force,-f] pass-name [pass-length]`
@@ -18,7 +18,7 @@ pub fn cmd_generate(
     length: Option<usize>,
 ) -> Result<()> {
     let prefix = config::store_dir();
-    check_sneaky_paths(&[path])?;
+    let (path, passfile) = checked_entry(&prefix, path)?;
 
     let length = length.unwrap_or_else(config::generated_length);
     if length == 0 {
@@ -32,7 +32,6 @@ pub fn cmd_generate(
     };
 
     // Create parent directories
-    let passfile = checked_passfile_path(&prefix, path)?;
     if let Some(parent) = passfile.parent() {
         std::fs::create_dir_all(parent)?;
     }
