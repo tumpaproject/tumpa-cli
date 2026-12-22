@@ -56,6 +56,7 @@ pub enum Command {
     /// (fingerprint or key ID). Anything else is treated as a path
     /// to a key file. To force file mode for a path that happens to
     /// be all-hex, prefix it with `./`.
+    #[clap(visible_alias = "desc")]
     Describe {
         /// A fingerprint, key ID, or path to a key file.
         #[clap(value_name = "FINGERPRINT_OR_FILE")]
@@ -793,9 +794,11 @@ mod tests {
     #[test]
     fn describe_with_fingerprint_routes_to_info() {
         let fp = "ABCDABCDABCDABCDABCDABCDABCDABCDABCDABCD"; // 40 hex
-        match parse(&["describe", fp]).unwrap() {
-            Mode::Info { key_id } => assert_eq!(key_id, fp),
-            other => panic!("expected Info, got {:?}", std::mem::discriminant(&other)),
+        for command in ["describe", "desc"] {
+            match parse(&[command, fp]).unwrap() {
+                Mode::Info { key_id } => assert_eq!(key_id, fp),
+                other => panic!("expected Info, got {:?}", std::mem::discriminant(&other)),
+            }
         }
     }
 
@@ -810,9 +813,11 @@ mod tests {
 
     #[test]
     fn describe_with_path_routes_to_desc() {
-        match parse(&["describe", "alice.asc"]).unwrap() {
-            Mode::Desc { path } => assert_eq!(path, PathBuf::from("alice.asc")),
-            other => panic!("expected Desc, got {:?}", std::mem::discriminant(&other)),
+        for command in ["describe", "desc"] {
+            match parse(&[command, "alice.asc"]).unwrap() {
+                Mode::Desc { path } => assert_eq!(path, PathBuf::from("alice.asc")),
+                other => panic!("expected Desc, got {:?}", std::mem::discriminant(&other)),
+            }
         }
     }
 

@@ -317,8 +317,11 @@ key after they renew their expiry or add new subkeys.
 
 ### Key information
 
+Use `tcli describe` or its alias `tcli desc` with a fingerprint, key ID, or key file.
+
 ```
 tcli describe <FINGERPRINT>
+tcli desc <KEY_ID>
 ```
 
 Shows algorithm, capabilities, UIDs (primary first), subkeys with
@@ -342,7 +345,7 @@ tcli describe mykey.asc
 tcli describe /path/to/key.pub
 ```
 
-Renders the same detail view as `--info`, but reads directly from a
+Renders the same detail view as a keystore lookup, but reads directly from a
 key file (armored or binary, public or secret) instead of the
 keystore. Nothing is imported or written — useful for reviewing a
 cert someone sent you before deciding to trust it.
