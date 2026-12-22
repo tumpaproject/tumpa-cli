@@ -4,15 +4,26 @@ All notable changes to tumpa-cli are documented in this file.
 Older releases (before 0.6.1) are documented by their git tags and
 commit history.
 
-## [Unreleased]
+## [0.6.5] - 2026-12-22
+
+### Security
+
+- `tcli export --binary` could include secret primary
+  and subkey packets when a secret key was stored. Both binary and
+  armored exports now contain only public material. Treat previously
+  shared binary exports of secret keys as potential key disclosures.
 
 ### Added
 
+- `tcli desc` is an alias for `tcli describe`. Both accept a fingerprint,
+  key ID, or key file.
+- `tpass show`, `insert`, and `generate` accept PassFF paths that start
+  with `/` and resolve them relative to the password store.
 - On Linux and macOS, the SSH agent can serve selected YubiKey PIV
   P-256 keys. Use `tcli piv status` and `tcli piv ssh-export` to inspect
   an existing key. See [PIV over SSH](docs/ssh-piv.md) for setup.
 - `just deb` builds `tumpa-cli` and `tpass` Debian packages. The first
-  registers `tclig` for `gpg` and `gpg2`; the second requires the matching
+  registers `tclig` for `gpg` and `gpg2`. The second requires the matching
   `tumpa-cli` version and registers `tpass` for `pass`. See the
   [Debian guide](docs/debian.md) for compatibility and migration notes.
 - `tclig` accepts `--import`, `--export`, `--show-keys`, `--fingerprint`, `--dearmor`,
@@ -21,49 +32,6 @@ commit history.
   subkey `fpr` records.
 - `--homedir DIR` uses a separate Tumpa database at `DIR/keys.db`
   and bypasses the default agent cache.
-
-### Fixed
-
-- The SSH agent checks reader presence before direct signing and clears
-  cached OpenPGP PINs when it loses track of an authentication slot.
-  The combined agent rejects alternate paths to its credential socket
-  when binding the SSH listener.
-- `tclig --verify SIGNATURE FILE` now checks the named data file.
-  An unknown signer returns exit status 2 and still emits `NO_PUBKEY`.
-  Git's `--verify SIGNATURE -` continues to read stdin.
-- **Security:** `tcli export --binary` could include secret primary
-  and subkey packets when a secret key was stored. Both binary and
-  armored exports now contain only public material. Treat previously
-  shared binary exports of secret keys as potential key disclosures.
-- `tcli import` exits unsuccessfully if an input fails, while retaining
-  keys imported successfully from other inputs. Both import commands
-  check identity and subkey bindings before updating the database.
-- `tcli export` accepts v6 primary and subkey fingerprints.
-- Both import commands preserve verified primary revocations appended
-  to a binary certificate and accept standalone revocations for stored
-  keys. Reimport the original backup if an earlier import lost a revocation.
-- GnuPG subkey-only backups can sign and decrypt with local subkeys.
-  Importing a full backup later restores missing secret key material.
-  `tclig -K` shows which packets have local secret material.
-- GnuPG tag 20 OCB messages can be decrypted with local v4 secret keys.
-- `tclig --encrypt --status-fd` reports the recipients and emits
-  `END_ENCRYPTION` after successfully writing the ciphertext.
-- `tclig` shows revoked identities, marks subkeys of revoked primaries
-  as revoked and reports primary key capabilities from verified key flags.
-- `tclig` can decrypt a message addressed to both a key and a passphrase
-  using an explicit message passphrase. On Unix, passphrase decryption
-  restores local line endings for text after signature verification.
-- SSH ECDSA signature conversion builds without deprecated generic-array
-  calls for P-256, P-384 and P-521.
-- Colon key listings report key sizes and algorithm IDs and escape
-  delimiters in user IDs.
-- On Unix, pinentry passphrases retain trailing spaces and decode
-  Assuan escapes, including `%25` for a literal percent sign.
-
-## [0.6.5] - 2026-12-14
-
-### Added
-
 - The release workflow now builds a Windows x64 ZIP containing
   `tcli.exe`, `tclig.exe`, the desktop PIN prompt, and a WSL wrapper.
   A PowerShell script also builds the Windows executables from source.
@@ -91,12 +59,52 @@ commit history.
 
 - `tclig` supports SOPS encryption and decryption through standard input
   and output, including the GPG compatibility flags SOPS passes.
-- Update to wecanencrypt 0.18.0, libtumpa 0.5.0, and pgp 0.22. Key listings
+- Updated to wecanencrypt 0.19.1, libtumpa 0.5.1, and pgp 0.23.0. Key listings
   use Jiff timestamps and retain the GnuPG colon format for creation and expiry.
 - CI builds the Windows executables and tests the PIN dialog and
   Git tag signing and verification from both Windows and WSL.
 - Git and EditorConfig now default repository text files to LF so
   Windows checkouts and edits keep shell scripts usable on Linux and WSL.
+
+### Fixed
+
+- When a signing key is available only on a smart card, signing now
+  reports card errors without prompting for a software key passphrase.
+  Card discovery and signing report when another application has
+  exclusive access to a reader.
+- The SSH agent checks reader presence before direct signing and clears
+  cached OpenPGP PINs when it loses track of an authentication slot.
+  The combined agent rejects alternate paths to its credential socket
+  when binding the SSH listener.
+- `tclig --verify SIGNATURE FILE` now checks the named data file.
+  An unknown signer returns exit status 2 and still emits `NO_PUBKEY`.
+  Git's `--verify SIGNATURE -` continues to read stdin.
+- `tcli import` exits unsuccessfully if an input fails, while retaining
+  keys imported successfully from other inputs. Both import commands
+  check identity and subkey bindings before updating the database.
+- `tcli export` accepts v6 primary and subkey fingerprints.
+- Both import commands preserve verified primary revocations appended
+  to a binary certificate and accept standalone revocations for stored
+  keys. Reimport the original backup if an earlier import lost a revocation.
+- GnuPG subkey-only backups can sign and decrypt with local subkeys.
+  Importing a full backup later restores missing secret key material.
+  `tclig -K` shows which packets have local secret material.
+- GnuPG tag 20 OCB messages can be decrypted with local v4 secret keys.
+- `tclig --encrypt --status-fd` reports the recipients and emits
+  `END_ENCRYPTION` after successfully writing the ciphertext.
+- For passphrase-encrypted messages, `tclig` emits `DECRYPTION_INFO`
+  only after successful decryption and reports the payload cipher.
+- `tclig` shows revoked identities, marks subkeys of revoked primaries
+  as revoked and reports primary key capabilities from verified key flags.
+- `tclig` can decrypt a message addressed to both a key and a passphrase
+  using an explicit message passphrase. On Unix, passphrase decryption
+  restores local line endings for text after signature verification.
+- SSH ECDSA signature conversion builds without deprecated generic-array
+  calls for P-256, P-384 and P-521.
+- Colon key listings report key sizes and algorithm IDs and escape
+  delimiters in user IDs.
+- On Unix, pinentry passphrases retain trailing spaces and decode
+  Assuan escapes, including `%25` for a literal percent sign.
 
 ## [0.6.4] - 2026-07-31
 
