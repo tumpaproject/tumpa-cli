@@ -1,18 +1,31 @@
 # tumpa-cli: tcli (GPG replacement) + tpass (password-store replacement)
+
+set dotenv-path := ".envrc"
+
+# Limit the local NSIS, osslsigncode and OpenSC search paths to Windows recipes.
+windows_env := if env("WINDOWS_SIGNING_DIR", "") == "" { "" } else {
+    'PATH="$WINDOWS_SIGNING_DIR/bin:$PATH" LD_LIBRARY_PATH="$WINDOWS_SIGNING_DIR/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
+}
+
 _default:
   @just --list
 
 # Fetch an attested Windows artifact and sign the ZIP contents and installer on Fedora.
 windows-release tag run_id:
-    python3 -B packaging/windows/release.py build {{quote(tag)}} --run-id {{quote(run_id)}}
+    {{windows_env}} python3 -B packaging/windows/release.py build {{quote(tag)}} --run-id {{quote(run_id)}}
+
+# Sign and verify one or more Windows executables in place.
+[positional-arguments]
+windows-sign +files:
+    {{windows_env}} python3 -B packaging/windows/sign.py "$@"
 
 # Verify Windows checksums, code signatures and timestamps locally.
 windows-verify tag:
-    python3 -B packaging/windows/release.py verify {{quote(tag)}}
+    {{windows_env}} python3 -B packaging/windows/release.py verify {{quote(tag)}}
 
 # Attach the tested Windows files to the existing draft without publishing it.
 windows-upload tag:
-    python3 -B packaging/windows/release.py upload {{quote(tag)}}
+    {{windows_env}} python3 -B packaging/windows/release.py upload {{quote(tag)}}
 
 # Build both binaries (debug)
 build:

@@ -13,17 +13,47 @@ start the run. Under **Artifacts** on the completed run, download
 `tclig.exe` and `tumpa-pinentry.exe` at its root. This manual workflow
 doesn't sign, tag or publish anything.
 
-## Prepare the Fedora machine
+## Use the shared signing tools
+
+On a machine with the shared tools in `~/.bin/windows-signing`, link the
+dotenv file once from the repository root.
+
+```bash
+ln -s "$HOME/.bin/windows-signing/.envrc" .envrc
+```
+
+If you already have an `.envrc`, merge the settings into it instead.
+`just` reads the file directly. Use dotenv assignments such as
+`export JSIGN_JAR="${HOME}/.bin/windows-signing/jsign.jar"`. Shell commands
+and `direnv allow` are unnecessary. Existing environment variables take
+precedence. Keep the token PIN out of the file.
+
+The shared file sets `WINDOWS_SIGNING_DIR`, `JSIGN_JAR`, `HARICA_PKCS11`,
+`OPENSC_CONF`, `NSISDIR` and the certificate and timestamp settings below.
+Windows recipes look in `$WINDOWS_SIGNING_DIR/bin` for `osslsigncode` and
+`makensis` and in `$WINDOWS_SIGNING_DIR/lib64` for OpenSC. The library path
+in `harica.cfg` must point to the installed PKCS#11 module. Leave
+`WINDOWS_SIGNING_DIR` unset to use system tools.
+
+Run this in the project whose name and URL should appear in the signature.
+It prompts for the PIN once per batch, modifies the files in place and
+verifies each signature and timestamp. Use copies to keep the originals.
+
+```bash
+just windows-sign "path/to/My App.exe" path/to/Setup.exe
+```
+
+## Prepare a new Fedora machine
 
 Install Python 3.11 or newer, Java, curl, Git, just, GitHub CLI, NSIS and
 osslsigncode. The Fedora rehearsal used NSIS 3.11, Jsign 7.6, OpenJDK 25
 and osslsigncode 2.12. Download the pinned [Jsign release](https://github.com/ebourg/jsign/releases/tag/7.6)
-into the ignored build directory from the repository root.
+into the shared directory once.
 
 ```bash
 sudo dnf install mingw-nsis-base mingw32-nsis mingw64-nsis osslsigncode
-mkdir -p target/windows-tools
-export JSIGN_JAR="$PWD/target/windows-tools/jsign.jar"
+mkdir -p -m 700 "$HOME/.bin/windows-signing"
+export JSIGN_JAR="$HOME/.bin/windows-signing/jsign.jar"
 curl -fLSs https://github.com/ebourg/jsign/releases/download/7.6/jsign-7.6.jar -o "$JSIGN_JAR"
 echo "6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5  $JSIGN_JAR" | sha256sum --check
 ```
@@ -50,8 +80,9 @@ keytool -list -v -keystore NONE -storetype PKCS11 \
 ```
 
 Confirm the publisher, validity, code-signing usage and SHA-256 fingerprint
-against your HARICA certificate. Configure the signing environment using
-the actual alias, certificate fingerprint and RFC 3161 timestamp service.
+against your HARICA certificate. Save the exports for Jsign, the token
+and the timestamp service in `~/.bin/windows-signing/.envrc` and link it as
+shown above.
 
 ```bash
 export HARICA_ALIAS='certificate alias'
@@ -69,7 +100,7 @@ Before using the real token for a release, sign a disposable copy of a known
 test executable. Signing modifies the file in place.
 
 ```bash
-python3 -B packaging/windows/sign.py /absolute/path/to/test-copy.exe
+just windows-sign /absolute/path/to/test-copy.exe
 ```
 
 On a clean Windows machine, check the publisher and run
