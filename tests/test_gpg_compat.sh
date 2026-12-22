@@ -78,7 +78,10 @@ echo "Use the imported secret key in its isolated home"
 printf 'test message\n' > clear
 g --recipient "$fp" --encrypt < clear > public-message.gpg
 TUMPA_PASSPHRASE=$(< passphrase) t -d public-message.gpg | cmp clear -
-t --recipient "$fp" --encrypt < clear > from-tclig
+t --status-fd 3 --recipient "$fp" --encrypt < clear > from-tclig 3> status
+grep -Fxq "[GNUPG:] KEY_CONSIDERED $fp 0" status
+grep -Fxq '[GNUPG:] BEGIN_ENCRYPTION 2 9' status
+grep -Fxq '[GNUPG:] END_ENCRYPTION' status
 g --decrypt from-tclig | cmp clear -
 [[ ! -e $TUMPA_KEYSTORE ]]
 

@@ -45,18 +45,11 @@ pub fn encrypt(
     signer_id: Option<&str>,
     keystore_path: Option<&PathBuf>,
 ) -> Result<()> {
-    encrypt_with_status(
-        input,
-        output,
-        recipients,
-        armor,
-        signer_id,
-        keystore_path,
-        std::io::stderr(),
-    )
+    let prepared = prepare_recipients(recipients, keystore_path, std::io::stderr())?;
+    encrypt_prepared(input, output, &prepared, armor, signer_id, std::io::sink())
 }
 
-/// Like [`encrypt`] but with an injectable status sink, for testability.
+/// Write both recipient errors and progress to the requested GnuPG status stream.
 pub fn encrypt_with_status(
     input: Option<&PathBuf>,
     output: &Path,
@@ -64,10 +57,23 @@ pub fn encrypt_with_status(
     armor: bool,
     signer_id: Option<&str>,
     keystore_path: Option<&PathBuf>,
-    status_out: impl Write,
+    mut status_out: impl Write,
 ) -> Result<()> {
-    let prepared = prepare_recipients(recipients, keystore_path, status_out)?;
+    let prepared = prepare_recipients(recipients, keystore_path, &mut status_out)?;
+    encrypt_prepared(input, output, &prepared, armor, signer_id, status_out)
+}
 
+fn encrypt_prepared(
+    input: Option<&PathBuf>,
+    output: &Path,
+    prepared: &PreparedRecipients,
+    armor: bool,
+    signer_id: Option<&str>,
+    mut status: impl Write,
+) -> Result<()> {
+    for fingerprint in &prepared.fingerprints {
+        writeln!(status, "[GNUPG:] KEY_CONSIDERED {fingerprint} 0")?;
+    }
     let plaintext = match input {
         Some(path) => {
             if path.as_os_str() == "-" {
@@ -89,10 +95,13 @@ pub fn encrypt_with_status(
         }
     };
 
-    let ciphertext = encrypt_bytes_prepared(&plaintext, &prepared, armor, signer_id)?;
-
+    // wecanencrypt uses AES-256 with SEIPDv1 for v4 recipients and
+    // SEIPDv2 (OCB) for v6, including when signing on a card.
+    let protection = if prepared.v6 { "0 9 2" } else { "2 9" };
+    writeln!(status, "[GNUPG:] BEGIN_ENCRYPTION {protection}")?;
+    let ciphertext = encrypt_bytes_prepared(&plaintext, prepared, armor, signer_id)?;
     write_ciphertext(output, &ciphertext, std::io::stdout())?;
-
+    writeln!(status, "[GNUPG:] END_ENCRYPTION")?;
     Ok(())
 }
 
@@ -101,6 +110,7 @@ fn write_ciphertext(output: &Path, ciphertext: &[u8], mut stdout: impl Write) ->
     if output.as_os_str() == "-" {
         stdout
             .write_all(ciphertext)
+            .and_then(|()| stdout.flush())
             .context("Failed to write ciphertext to stdout")?;
     } else {
         std::fs::write(output, ciphertext)
@@ -112,6 +122,8 @@ fn write_ciphertext(output: &Path, ciphertext: &[u8], mut stdout: impl Write) ->
 pub struct PreparedRecipients {
     keystore: wecanencrypt::KeyStore,
     keys: Vec<Vec<u8>>,
+    fingerprints: Vec<String>,
+    v6: bool,
 }
 
 /// Resolve recipients and emit all `INV_RECP` status lines before any
@@ -127,12 +139,18 @@ pub fn prepare_recipients(
     // failure, instead of bailing on the first one. The Mail extension
     // shows a per-recipient warning in the compose pane based on this.
     let mut resolved: Vec<Vec<u8>> = Vec::with_capacity(recipients.len());
+    let mut fingerprints = Vec::with_capacity(recipients.len());
+    let mut v6 = false;
     let mut failed: Vec<&str> = Vec::new();
 
     for r in recipients {
         match ltstore::resolve_recipient(&keystore, r) {
             Ok((data, info)) => match ltstore::ensure_key_usable_for_encryption(&info) {
-                Ok(()) => resolved.push(data),
+                Ok(()) => {
+                    v6 |= info.key_version == wecanencrypt::KeyVersion::V6;
+                    fingerprints.push(info.fingerprint);
+                    resolved.push(data);
+                }
                 Err(_unusable) => {
                     // Revoked / expired / no encryption-capable subkey:
                     // GnuPG also reports these as INV_RECP.
@@ -154,6 +172,8 @@ pub fn prepare_recipients(
     Ok(PreparedRecipients {
         keystore,
         keys: resolved,
+        fingerprints,
+        v6,
     })
 }
 

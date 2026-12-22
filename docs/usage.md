@@ -1028,6 +1028,10 @@ Produce ASCII-armored output:
 tclig -e -a -r <FINGERPRINT> -o secret.asc document.txt
 ```
 
+Use `--status-fd` to receive `KEY_CONSIDERED`, `BEGIN_ENCRYPTION` and
+`END_ENCRYPTION` on a separate descriptor. The last record appears only
+after the ciphertext has been written successfully.
+
 ### Passphrase encryption
 
 `tclig --symmetric` (`-c`) uses AES-256 with integrity protection and

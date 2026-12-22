@@ -95,6 +95,34 @@ fn tcli_exports_only_public_packets_even_for_a_secret_key() {
 }
 
 #[test]
+fn encryption_status_tracks_recipients_and_successful_output() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    success(tclig(home, &["--import"], PUBLIC));
+    let encrypt = |output: &str| {
+        tclig(
+            home,
+            &["--status-fd", "1", "-e", "-r", SUB_FP, "-o", output],
+            b"message",
+        )
+    };
+    let begin = format!("[GNUPG:] KEY_CONSIDERED {PUBLIC_FP} 0\n[GNUPG:] BEGIN_ENCRYPTION 2 9\n");
+    let status = success(encrypt("message.gpg"));
+    assert_eq!(
+        status,
+        format!("{begin}[GNUPG:] END_ENCRYPTION\n").as_bytes()
+    );
+    assert!(!fs::read(home.join("message.gpg")).unwrap().is_empty());
+
+    let failed = encrypt("missing/message.gpg");
+    assert!(!failed.status.success());
+    assert_eq!(failed.stdout, begin.as_bytes());
+    let default = tclig(home, &["-e", "-r", PUBLIC_FP], b"message");
+    assert!(default.stderr.is_empty());
+    assert!(!success(default).is_empty());
+}
+
+#[test]
 fn v6_fingerprints_and_key_ids_select_the_same_public_certificate() {
     let dir = tempdir().unwrap();
     let home = dir.path();
@@ -117,6 +145,12 @@ fn v6_fingerprints_and_key_ids_select_the_same_public_certificate() {
     let listing = String::from_utf8(listing).unwrap();
     assert_eq!(listing.lines().next().unwrap().split(':').nth(4), Some(id));
     assert!(listing.contains(&format!("fpr:::::::::{fp}:")));
+    let status = success(tclig(
+        home,
+        &["--status-fd", "1", "-e", "-r", fp, "-o", "v6.gpg"],
+        b"message",
+    ));
+    assert!(status.ends_with(b"[GNUPG:] BEGIN_ENCRYPTION 0 9 2\n[GNUPG:] END_ENCRYPTION\n"));
     let public = success(tclig(home, &["--export", fp], b""));
     assert_public_only(&public, 1);
     assert_eq!(success(tclig(home, &["--export", id], b"")), public);
