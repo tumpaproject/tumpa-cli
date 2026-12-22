@@ -5,9 +5,7 @@
 //! whose fingerprint matches a primary or subkey of any stored cert.
 //!
 //! Read-write on the keystore. Read-only on the cards (no PIN prompts,
-//! no APDU writes). The ssh-agent + GPG dispatch logic uses these rows
-//! to find the card holding a given key, so without them `ssh-add -L`
-//! returns no card-backed identities even when the card is plugged in.
+//! no APDU writes). `tcli describe` displays the recorded associations.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -20,10 +18,6 @@ use wecanencrypt::keystore::StoredCardKey;
 use crate::store;
 
 /// Map a `KeySlot` to the textual name `link::link` expects.
-///
-/// The `card_keys.slot` column is documented as one of these three
-/// strings; the SSH agent's enumerator filters on `slot = "authentication"`,
-/// so any drift here silently breaks ssh-add / git ssh-signing.
 fn slot_str(slot: KeySlot) -> &'static str {
     match slot {
         KeySlot::Signature => "signature",

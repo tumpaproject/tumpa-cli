@@ -17,6 +17,7 @@ and direct encryption/decryption.
 - [Encryption and decryption](#encryption-and-decryption)
 - [Signing and verifying with `tcli`](#signing-and-verifying-with-tcli)
 - [Agent (passphrase cache + SSH)](#agent-passphrase-cache--ssh)
+- [PIV keys and SSH agent forwarding](ssh-piv.md)
 - [Hardware OpenPGP cards](#hardware-openpgp-cards)
 - [Passphrase handling](#passphrase-handling)
 - [Environment variables](#environment-variables)
@@ -1343,12 +1344,19 @@ ssh-add -L    # list available SSH keys
 ssh user@host # authenticate
 ```
 
+### PIV keys
+
+On Linux and macOS, `tcli agent --ssh` and `tcli ssh-agent` can also
+serve existing PIV ECDSA P-256 keys. Use `tcli piv status SLOT` to
+find the SSH fingerprint, then select each key with
+`--piv-key SLOT=SHA256:FINGERPRINT`. See [PIV over SSH](ssh-piv.md)
+for export, service configuration, forwarding risks and a Debian
+`sudo` example.
+
 ### On-disk OpenSSH keys (`~/.ssh`)
 
 The SSH agent also serves plain OpenSSH private keys found in
-`~/.ssh` (e.g. `id_ed25519`, `id_rsa`), so it can fully replace
-`ssh-agent` even for keys that were never imported into the tumpa
-keystore. Nothing needs to be registered — the directory is rescanned
+`~/.ssh` (e.g. `id_ed25519`, `id_rsa`). The directory is rescanned
 on every `ssh-add -L`, so a freshly generated key shows up without
 restarting the agent.
 
@@ -1403,8 +1411,9 @@ via pinentry). The agent must be running — `tcli cache clear` errors
 out with `Agent socket … does not exist. Start it with \`tcli agent\``
 if it isn't.
 
-Common uses: rotating a key's passphrase, recovering after a wrong PIN,
-or forcing a re-prompt before handing the laptop to someone else.
+The cache holds OpenPGP credentials and OpenSSH passphrases. PIV PIN
+verification lives on the token. Neither the cache TTL nor `tcli cache
+clear` ends a PIV session.
 
 ### Starting the agent automatically
 
@@ -1722,9 +1731,9 @@ visible, `tcli card status` and `tcli card list` report
 
 ### PIN entry
 
-Card PINs are prompted via pinentry, the same way as software key
-passphrases. Set `TUMPA_PASSPHRASE` for non-interactive card PIN
-entry (e.g., in CI).
+OpenPGP PINs are prompted via pinentry, the same way as software key
+passphrases. `TUMPA_PASSPHRASE` supports non-interactive OpenPGP PIN
+entry. PIV uses a separate local `PIV PIN` prompt.
 
 ### Seeing which cards hold a key
 
@@ -1759,11 +1768,10 @@ link`](#linking-a-card-to-a-keystore-key) to repair it.
 
 When you upload a key to a card, tumpa records a row in the keystore's
 `card_keys` table mapping each card slot's fingerprint to the
-corresponding key in `~/.tumpa/keys.db`. The SSH agent uses these rows
-to find which card holds the authentication subkey of a given key, so
-**without the link `tcli ssh-agent` advertises no card-backed
-identities** — `ssh-add -L` prints nothing even with the card plugged
-in.
+corresponding key in `~/.tumpa/keys.db`. `tcli describe` uses these
+rows. The SSH agent looks up the OpenPGP authentication subkey by
+fingerprint in the keystore. PIV discovery reads the selected slot
+directly.
 
 If the link is missing (uploaded with an older tumpa build, or the key
 landed on the card via `gpg --edit-key … keytocard`), repair it from
@@ -1907,8 +1915,9 @@ tcli card reset [--card-ident IDENT]
 
 ## Passphrase handling
 
-`tcli` needs a passphrase (for software keys) or PIN (for cards)
-whenever a secret key operation is performed.
+The following acquisition order applies to OpenPGP operations.
+[PIV signatures](ssh-piv.md) use the token's verification state and
+local pinentry.
 
 ### Acquisition order
 
@@ -1952,7 +1961,8 @@ TTL (default 30 minutes). This is especially valuable for:
 | Variable | Purpose | Default |
 |---|---|---|
 | `TUMPA_KEYSTORE` | Path to the tumpa keystore database | `~/.tumpa/keys.db` |
-| `TUMPA_PASSPHRASE` | Passphrase / PIN for non-interactive use | (prompt) |
+| `TUMPA_PASSPHRASE` | Non-interactive passphrase or OpenPGP PIN; ignored for PIV | (prompt) |
+| `TUMPA_PIV_KEYS` | Comma-separated `SLOT=SHA256:FINGERPRINT` selections for the SSH agent | (disabled) |
 | `TUMPA_SSH_DIR` | Directory scanned for OpenSSH private keys (empty = disable) | `~/.ssh` |
 | `PINENTRY_PROGRAM` | Path to the pinentry binary | `pinentry` |
 | `RUST_LOG` | Log level (`error`, `warn`, `info`, `debug`, `trace`) | `error` |
@@ -1984,12 +1994,11 @@ the most common causes are (in order):
 2. The agent isn't serving SSH. `tcli agent` alone binds the GPG
    cache only — use `tcli agent --ssh` (or the systemd
    `tumpa-agent.service` / `tumpa-ssh-agent.service` units).
-3. The card has the auth subkey but the keystore doesn't know which
-   key it belongs to. Run `tcli card link` (see [Linking a card to a
-   keystore key](#linking-a-card-to-a-keystore-key)) to write the
-   missing `card_keys` rows.
-4. The keystore has no auth-capable subkey at all. `tcli describe
-   <FP>` should list a subkey with `[A]` capability.
+3. For OpenPGP, compare the authentication fingerprint in `tcli card
+   status` with the `[A]` subkey in `tcli describe <FP>`. Import the
+   public certificate into the agent's keystore if it is missing.
+4. For PIV, compare `tcli piv status SLOT` with the running agent's
+   [slot and SSH fingerprint selection](ssh-piv.md).
 
 ### Smartcard reader busy
 

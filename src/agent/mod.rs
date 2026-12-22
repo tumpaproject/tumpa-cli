@@ -38,12 +38,38 @@ pub(crate) use client::request;
 /// ssh-agent — security relies on Unix file permissions, not on
 /// protocol-level authentication. Passphrases are transmitted in
 /// base64 encoding (not encrypted) over the socket.
+///
+/// # Errors
+///
+/// Returns an error if either requested endpoint cannot be created or bound.
 pub async fn run_agent(
     ssh: bool,
     ssh_host: Option<String>,
     cache_ttl: u64,
     keystore_path: Option<PathBuf>,
 ) -> Result<()> {
+    run_agent_with_piv(ssh, ssh_host, cache_ttl, keystore_path, Vec::new()).await
+}
+
+/// Runs the unified agent with explicitly selected PIV keys.
+///
+/// The credential listener is bound first so Unix can compare its device
+/// and inode with any existing SSH socket. A failed SSH bind stops startup.
+/// The cache sweep uses `cache_ttl` in seconds. PIV verification lives on
+/// the token and is independent of the credential cache.
+///
+/// # Errors
+///
+/// Returns an error for PIV without SSH, incompatible endpoints, or failure
+/// to create or bind either listener.
+pub async fn run_agent_with_piv(
+    ssh: bool,
+    ssh_host: Option<String>,
+    cache_ttl: u64,
+    keystore_path: Option<PathBuf>,
+    piv_keys: Vec<crate::ssh::piv::Selection>,
+) -> Result<()> {
+    anyhow::ensure!(ssh || piv_keys.is_empty(), "PIV keys require agent --ssh");
     let cache = Arc::new(Mutex::new(CredentialCache::new()));
     let socket_path = default_socket_path()?;
 
@@ -86,29 +112,26 @@ pub async fn run_agent(
 
     // Start SSH agent if requested
     if ssh {
-        let ssh_cache = cache.clone();
         #[cfg(unix)]
-        let ssh_host = ssh_host.unwrap_or_else(|| {
-            default_ssh_socket_path()
-                .map(|p| format!("unix://{}", p))
-                .unwrap_or_else(|_| "unix:///tmp/tcli-ssh.sock".to_string())
-        });
-
+        let ssh_listener = {
+            let host = match ssh_host {
+                Some(host) => host,
+                None => format!("unix://{}", default_ssh_socket_path()?),
+            };
+            crate::ssh::bind_listener(&host, &piv_keys, Some(&socket_path))?
+        };
         #[cfg(windows)]
-        let ssh_host = ssh_host.map(Ok).unwrap_or_else(default_ssh_socket_path)?;
-        let ks_path = keystore_path.clone();
-        #[cfg(windows)]
-        let ssh_listener = windows::PipeListener::bind(std::path::Path::new(&ssh_host))?;
+        let ssh_listener = {
+            let host = ssh_host.map(Ok).unwrap_or_else(default_ssh_socket_path)?;
+            windows::PipeListener::bind(std::path::Path::new(&host))?
+        };
+        let backend = crate::ssh::agent::TumpaBackend::with_cache_and_piv(
+            keystore_path,
+            cache.clone(),
+            piv_keys,
+        );
         tokio::spawn(async move {
-            #[cfg(windows)]
-            let result = crate::ssh::serve_pipe(
-                ssh_listener,
-                crate::ssh::agent::TumpaBackend::with_cache(ks_path, ssh_cache),
-            )
-            .await;
-            #[cfg(unix)]
-            let result = crate::ssh::run_agent_with_cache(&ssh_host, ks_path, ssh_cache).await;
-            if let Err(e) = result {
+            if let Err(e) = crate::ssh::serve(ssh_listener, backend).await {
                 eprintln!("SSH agent error: {}", e);
             }
         });

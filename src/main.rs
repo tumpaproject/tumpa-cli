@@ -30,19 +30,26 @@ fn main() {
             ssh,
             ssh_host,
             cache_ttl,
+            piv_keys,
         }) => {
             let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
-            rt.block_on(tumpa_cli::agent::run_agent(
+            rt.block_on(tumpa_cli::agent::run_agent_with_piv(
                 ssh,
                 ssh_host,
                 cache_ttl,
                 keystore_path,
+                piv_keys,
             ))
         }
-        Ok(Mode::SshAgent { host }) => {
+        Ok(Mode::SshAgent { host, piv_keys }) => {
             let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
-            rt.block_on(ssh::run_agent(&host, keystore_path))
+            rt.block_on(ssh::run_agent_with_piv(&host, keystore_path, piv_keys))
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Ok(Mode::Piv(cmd)) => match cmd {
+            PivCommand::Status { slot } => ssh::piv::status(slot),
+            PivCommand::SshExport { slot, fingerprint } => ssh::piv::export(slot, fingerprint),
+        },
         Ok(Mode::SshExport {
             key_id,
             ssh_pubkey_file,

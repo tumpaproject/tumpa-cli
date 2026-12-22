@@ -2085,6 +2085,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyroost-piv"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3a62b9150152f4b3516cd7f52101efc6939acd070d61efb756fce30fbee579"
+dependencies = [
+ "keyroost-proto",
+ "zeroize",
+]
+
+[[package]]
+name = "keyroost-proto"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5545ffb7182a955454e0274adc288067124635c8c199bb9f4889cecc9400a942"
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4143,12 +4159,15 @@ version = "0.6.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "card-backend-pcsc",
  "clap",
  "clap_complete",
  "dirs",
  "env_logger",
+ "flate2",
  "hex",
  "jiff",
+ "keyroost-piv",
  "libc",
  "libtumpa",
  "log",

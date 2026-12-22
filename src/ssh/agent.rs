@@ -1,3 +1,9 @@
+//! Routes SSH requests to the matching card, keystore entry or disk key.
+//!
+//! Each client receives a backend clone. Sessions share the reader registry
+//! and credential cache. Blocking tasks keep PC/SC, pinentry and disk I/O
+//! off the runtime workers handling other clients.
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -10,166 +16,63 @@ use ssh_key::public::KeyData;
 use ssh_key::{Algorithm, Signature};
 
 use crate::cache::CredentialCache;
-use crate::card_touch::{self, Op as TouchOp};
 use crate::pinentry;
+use crate::ssh::cards::{Cards, Key, OpenPgp, Reader};
 use crate::ssh::disk_keys::{self, DiskKey};
+use crate::ssh::piv;
 use crate::store;
 
-/// Pre-resolved card SSH identity, cached in memory.
-#[derive(Clone, Debug)]
-struct CardSshIdentity {
-    card_ident: String,
-    cardholder_name: Option<String>,
-    ssh_key_data: KeyData,
-    comment: String,
-}
-
-/// SSH agent backend serving keys from the tumpa keystore and OpenPGP cards.
+/// SSH identities from OpenPGP, selected PIV slots, and OpenSSH files.
 ///
-/// Card identities are enumerated once at startup and cached. On each
-/// `request_identities()` call, only `list_all_cards()` (1 SELECT) is
-/// called to check if the card set changed — full re-enumeration happens
-/// only when cards are added, removed, or swapped. `sign()` uses the
-/// cache directly with zero card I/O.
+/// Discovery runs on demand. Cloning the backend preserves the per-reader
+/// operation locks, including while another client waits for a touch.
 #[derive(Clone)]
 pub struct TumpaBackend {
     keystore_path: Option<PathBuf>,
     cache: Arc<Mutex<CredentialCache>>,
-    /// Cached card SSH identities. Updated on startup and when
-    /// `request_identities` detects a card set change.
-    card_identities: Arc<Mutex<Vec<CardSshIdentity>>>,
-    /// Card ident set from the last enumeration, used to detect changes.
-    known_card_idents: Arc<Mutex<HashSet<String>>>,
+    cards: Arc<Cards>,
 }
 
 impl TumpaBackend {
+    /// Creates an SSH backend with a private cache and PIV disabled.
     pub fn new(keystore_path: Option<PathBuf>) -> Self {
-        let backend = Self {
-            keystore_path,
-            cache: Arc::new(Mutex::new(CredentialCache::new())),
-            card_identities: Arc::new(Mutex::new(Vec::new())),
-            known_card_idents: Arc::new(Mutex::new(HashSet::new())),
-        };
-        log_pinentry_at_startup();
-        backend.refresh_card_identities();
-        backend
+        Self::with_cache(keystore_path, Arc::new(Mutex::new(CredentialCache::new())))
     }
 
-    /// Create a backend with a shared credential cache.
-    /// Used when the SSH agent runs alongside the GPG cache agent.
+    /// Creates a backend with a shared credential cache and PIV disabled.
     pub fn with_cache(keystore_path: Option<PathBuf>, cache: Arc<Mutex<CredentialCache>>) -> Self {
-        let backend = Self {
+        Self::with_cache_and_piv(keystore_path, cache, Vec::new())
+    }
+
+    /// Builds the backend after the listener has enforced the PIV transport rules.
+    pub(crate) fn with_cache_and_piv(
+        keystore_path: Option<PathBuf>,
+        cache: Arc<Mutex<CredentialCache>>,
+        piv_keys: Vec<piv::Selection>,
+    ) -> Self {
+        log_pinentry_at_startup();
+        Self {
             keystore_path,
             cache,
-            card_identities: Arc::new(Mutex::new(Vec::new())),
-            known_card_idents: Arc::new(Mutex::new(HashSet::new())),
-        };
-        log_pinentry_at_startup();
-        backend.refresh_card_identities();
-        backend
-    }
-
-    /// Full card enumeration: list cards, get details, resolve SSH pubkeys.
-    ///
-    /// Called at startup and when `check_card_changes` detects the card
-    /// set has changed. Updates `card_identities` and `known_card_idents`.
-    /// Also clears stale cached PINs for removed/swapped cards.
-    fn refresh_card_identities(&self) {
-        let cards = wecanencrypt::card::list_all_cards().unwrap_or_default();
-        let current_idents: HashSet<String> = cards.iter().map(|c| c.ident.clone()).collect();
-
-        let mut new_identities = Vec::new();
-
-        for card in &cards {
-            if let Ok(info) = wecanencrypt::card::get_card_details(Some(&card.ident)) {
-                log::info!(
-                    "Card {} ({}): auth_fp={:?}",
-                    card.ident,
-                    card.manufacturer_name,
-                    info.authentication_fingerprint
-                );
-                if let Some(ref auth_fp) = info.authentication_fingerprint {
-                    let auth_fp_upper = auth_fp.to_uppercase();
-                    if let Ok(keystore) = store::open_keystore(self.keystore_path.as_ref()) {
-                        if let Ok(Some(key_data)) =
-                            keystore.find_by_subkey_fingerprint(&auth_fp_upper)
-                        {
-                            if let Ok(ssh_pubkey) =
-                                wecanencrypt::get_ssh_pubkey(&key_data, Some(&card.ident))
-                            {
-                                if let Ok(parsed_pubkey) = parse_ssh_pubkey_line(&ssh_pubkey) {
-                                    log::info!("  Cached SSH identity for card {}", card.ident);
-                                    new_identities.push(CardSshIdentity {
-                                        card_ident: card.ident.clone(),
-                                        cardholder_name: info.cardholder_name.clone(),
-                                        ssh_key_data: parsed_pubkey,
-                                        comment: format!("card:{}", card.ident),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Clear stale PINs for cards that disappeared
-        if let (Ok(old_idents), Ok(mut pin_cache)) =
-            (self.known_card_idents.lock(), self.cache.lock())
-        {
-            for ident in old_idents.iter() {
-                if !current_idents.contains(ident) {
-                    log::info!("Card {} removed, clearing cached PIN", ident);
-                    pin_cache.remove(ident);
-                }
-            }
-        }
-
-        if let Ok(mut ids) = self.card_identities.lock() {
-            *ids = new_identities;
-        }
-        if let Ok(mut known) = self.known_card_idents.lock() {
-            *known = current_idents;
+            cards: Arc::new(Cards::new(piv_keys)),
         }
     }
 
-    /// Enumerate OpenSSH private keys on disk (default `~/.ssh`).
-    ///
-    /// Rescans on every call: the scan is a handful of small file
-    /// reads, and it means keys added or removed while the agent runs
-    /// are picked up immediately. The synchronous filesystem walk runs
-    /// on the blocking pool so it cannot stall other sessions sharing
-    /// the async worker threads.
-    async fn scan_disk_keys(&self) -> Vec<DiskKey> {
-        let Some(dir) = disk_keys::ssh_dir() else {
-            return Vec::new();
-        };
-        tokio::task::spawn_blocking(move || disk_keys::scan(&dir))
-            .await
+    /// A missing PC/SC service must leave unrelated software keys usable.
+    /// The caller still enforces PIV reservations on an empty result.
+    fn card_targets(&self, requested: Option<&KeyData>) -> Vec<(Arc<Reader>, Key)> {
+        self.cards
+            .targets(self.keystore_path.as_ref(), &self.cache, requested)
             .unwrap_or_else(|e| {
-                log::error!("Disk key scan task failed: {}", e);
+                log::warn!("SSH card discovery: {e:#}");
                 Vec::new()
             })
     }
 
-    /// Quick check: has the set of connected cards changed?
-    ///
-    /// Calls only `list_all_cards()` (1 SELECT) and compares the ident
-    /// set against the cached set. If different, triggers a full
-    /// `refresh_card_identities()`.
-    fn check_card_changes(&self) {
-        let cards = wecanencrypt::card::list_all_cards().unwrap_or_default();
-        let current_idents: HashSet<String> = cards.iter().map(|c| c.ident.clone()).collect();
-
-        let changed = match self.known_card_idents.lock() {
-            Ok(known) => *known != current_idents,
-            Err(_) => true,
-        };
-
-        if changed {
-            log::info!("Card set changed, refreshing identities");
-            self.refresh_card_identities();
-        }
+    fn scan_disk_keys(&self) -> Vec<DiskKey> {
+        disk_keys::ssh_dir()
+            .map(|dir| disk_keys::scan(&dir))
+            .unwrap_or_default()
     }
 }
 
@@ -180,24 +83,26 @@ impl Session for TumpaBackend {
     }
 
     async fn request_identities(&mut self) -> Result<Vec<Identity>, AgentError> {
-        log::debug!("request_identities");
+        let backend = self.clone();
+        tokio::task::spawn_blocking(move || backend.identities())
+            .await
+            .map_err(AgentError::other)
+    }
 
-        // Quick check if cards changed (1 SELECT only)
-        self.check_card_changes();
+    async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
+        let backend = self.clone();
+        tokio::task::spawn_blocking(move || backend.sign_request(request))
+            .await
+            .map_err(AgentError::other)?
+    }
+}
 
+impl TumpaBackend {
+    fn identities(&self) -> Vec<Identity> {
+        let cards = self.card_targets(None);
         let mut identities = Vec::new();
 
-        // 1. Card identities from cache (zero additional card I/O)
-        if let Ok(card_ids) = self.card_identities.lock() {
-            for id in card_ids.iter() {
-                identities.push(Identity {
-                    pubkey: id.ssh_key_data.clone(),
-                    comment: id.comment.clone(),
-                });
-            }
-        }
-
-        // 2. Software key identities from keystore
+        // Software key identities from keystore
         if let Ok(keystore) = store::open_keystore(self.keystore_path.as_ref()) {
             if let Ok(secret_keys) = keystore.list_secret_keys() {
                 for key_info in &secret_keys {
@@ -241,69 +146,72 @@ impl Session for TumpaBackend {
             }
         }
 
-        // 3. On-disk OpenSSH keys from ~/.ssh (rescanned every call so
+        // On-disk OpenSSH keys from ~/.ssh (rescanned every call so
         // newly created keys appear without restarting the agent)
-        for disk_key in self.scan_disk_keys().await {
-            if identities.iter().any(|i| i.pubkey == disk_key.public) {
-                continue;
-            }
+        for disk_key in self.scan_disk_keys() {
             identities.push(Identity {
-                pubkey: disk_key.public.clone(),
-                comment: disk_key.comment.clone(),
+                pubkey: disk_key.public,
+                comment: disk_key.comment,
             });
         }
 
+        let mut seen = HashSet::new();
+        let software = identities
+            .into_iter()
+            .filter(|id| !self.cards.piv.reserves(&id.pubkey));
+        let identities: Vec<_> = cards
+            .into_iter()
+            .map(|(_, key)| key.identity())
+            .chain(software)
+            .filter(|id| seen.insert(id.pubkey.clone()))
+            .collect();
         log::info!("Returning {} identities", identities.len());
-        Ok(identities)
+        identities
     }
 
-    async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
+    /// Resolves the reader before signing, including for direct requests
+    /// that arrive without an earlier identity listing.
+    ///
+    /// Once dispatched, a card result is final. Retrying on another reader
+    /// or in software could repeat an operation after a timeout or cancel.
+    fn sign_request(&self, request: SignRequest) -> Result<Signature, AgentError> {
         log::debug!("sign request for pubkey {:?}", request.pubkey.algorithm());
 
-        // Look up card_ident from cache (zero card I/O)
-        let card_match = {
-            let card_ids = self
-                .card_identities
-                .lock()
-                .map_err(|_| AgentError::Failure)?;
-            card_ids
-                .iter()
-                .find(|id| id.ssh_key_data == request.pubkey)
-                .cloned()
-        };
-
-        if let Some(card_id) = card_match {
-            return self
-                .sign_with_card(
-                    &card_id.card_ident,
-                    card_id.cardholder_name.as_deref(),
-                    &request,
-                )
-                .await;
+        let reserved = self.cards.piv.reserves(&request.pubkey);
+        if reserved
+            && (request.flags != 0
+                || !matches!(
+                    request.pubkey,
+                    KeyData::Ecdsa(ssh_key::public::EcdsaPublicKey::NistP256(_))
+                ))
+        {
+            log::error!("PIV requires an ECDSA P-256 key and zero SSH signature flags");
+            return Err(AgentError::Failure);
         }
 
-        // Cache miss — maybe a new card was just plugged in.
-        // Re-enumerate and try again.
-        self.refresh_card_identities();
-        let card_match = {
-            let card_ids = self
-                .card_identities
-                .lock()
-                .map_err(|_| AgentError::Failure)?;
-            card_ids
-                .iter()
-                .find(|id| id.ssh_key_data == request.pubkey)
-                .cloned()
-        };
-
-        if let Some(card_id) = card_match {
-            return self
-                .sign_with_card(
-                    &card_id.card_ident,
-                    card_id.cardholder_name.as_deref(),
-                    &request,
-                )
-                .await;
+        let target = self
+            .card_targets(Some(&request.pubkey))
+            .into_iter()
+            .find(|(_, key)| key.identity().pubkey == request.pubkey);
+        if let Some((reader, key)) = target {
+            let mut connection = reader.operation.lock().map_err(|_| AgentError::Failure)?;
+            return match key {
+                Key::Piv(key) => connection
+                    .sign(&reader.name, &key, &request.data)
+                    .map_err(|e| {
+                        log::error!("PIV signing failed: {:#}", piv::pcsc_error(e));
+                        AgentError::Failure
+                    }),
+                Key::OpenPgp(key, _) => {
+                    *connection = piv::Connection::default();
+                    self.sign_with_card(&reader, &key, &request)
+                }
+            };
+        }
+        // A selected fingerprint belongs exclusively to PIV, even while absent.
+        if reserved {
+            log::error!("Selected PIV key unavailable; check the token, slot and reader access");
+            return Err(AgentError::Failure);
         }
 
         // No card match — try software keys from keystore
@@ -324,14 +232,12 @@ impl Session for TumpaBackend {
                         {
                             if let Ok(parsed_pubkey) = parse_ssh_pubkey_line(&ssh_pubkey_line) {
                                 if parsed_pubkey == request.pubkey {
-                                    return self
-                                        .sign_with_software_key(
-                                            &key_data,
-                                            &key_info.fingerprint,
-                                            comment,
-                                            &request,
-                                        )
-                                        .await;
+                                    return self.sign_with_software_key(
+                                        &key_data,
+                                        &key_info.fingerprint,
+                                        comment,
+                                        &request,
+                                    );
                                 }
                             }
                         }
@@ -343,11 +249,10 @@ impl Session for TumpaBackend {
         // No keystore match -- try on-disk OpenSSH keys from ~/.ssh
         if let Some(disk_key) = self
             .scan_disk_keys()
-            .await
             .into_iter()
             .find(|k| k.public == request.pubkey)
         {
-            return self.sign_with_disk_key(&disk_key, &request).await;
+            return self.sign_with_disk_key(&disk_key, &request);
         }
 
         log::debug!("No matching key found for sign request");
@@ -358,22 +263,20 @@ impl Session for TumpaBackend {
 impl TumpaBackend {
     /// Sign an SSH authentication request using a hardware OpenPGP card.
     ///
-    /// Retries up to 3 times if the PIN is wrong, prompting via pinentry
-    /// each time.
-    async fn sign_with_card(
+    /// Only prompt again when the card reports remaining attempts. An
+    /// environment PIN cannot change between attempts. Other errors make
+    /// the slot uncertain, so discard the snapshot and its cached PIN.
+    fn sign_with_card(
         &self,
-        card_ident: &str,
-        cardholder_name: Option<&str>,
+        reader: &Reader,
+        key: &OpenPgp,
         request: &SignRequest,
     ) -> Result<Signature, AgentError> {
-        log::info!("Signing with card {}", card_ident);
-
-        card_touch::maybe_notify_touch(TouchOp::Auth, Some(card_ident));
+        use openpgp_card::ocard::StatusBytes;
+        let card_ident = key.ident.as_str();
 
         const MAX_PIN_RETRIES: u32 = 3;
         let sign_data = prepare_sign_data(request).ok_or(AgentError::Failure)?;
-
-        let mut last_error = String::new();
 
         for attempt in 0..MAX_PIN_RETRIES {
             let pin = if attempt == 0 {
@@ -384,7 +287,9 @@ impl TumpaBackend {
                 match cached {
                     Some(p) => p,
                     None => {
-                        let holder = cardholder_name
+                        let holder = key
+                            .holder
+                            .as_deref()
                             .map(pinentry::format_cardholder_name)
                             .filter(|n| !n.is_empty());
                         let desc = if let Some(name) = holder {
@@ -399,9 +304,6 @@ impl TumpaBackend {
                     }
                 }
             } else {
-                if let Ok(mut cache) = self.cache.lock() {
-                    cache.remove(card_ident);
-                }
                 let desc = format!(
                     "Wrong PIN for card {} (attempt {}/{}). Try again",
                     card_ident,
@@ -414,68 +316,37 @@ impl TumpaBackend {
                 })?
             };
 
-            let result = match &request.pubkey {
-                KeyData::Rsa(_) => {
-                    let hash = match sign_data.hash_alg {
-                        wecanencrypt::SshHashAlgorithm::Sha256 => {
-                            wecanencrypt::card::CardHash::SHA256(
-                                sign_data
-                                    .data
-                                    .clone()
-                                    .try_into()
-                                    .map_err(|_| AgentError::Failure)?,
-                            )
-                        }
-                        wecanencrypt::SshHashAlgorithm::Sha512 => {
-                            wecanencrypt::card::CardHash::SHA512(
-                                sign_data
-                                    .data
-                                    .clone()
-                                    .try_into()
-                                    .map_err(|_| AgentError::Failure)?,
-                            )
-                        }
-                    };
-                    wecanencrypt::card::ssh_authenticate_for_hash_on_card(
-                        hash,
-                        pin.as_bytes(),
-                        Some(card_ident),
-                    )
-                }
-                _ => wecanencrypt::card::ssh_authenticate_on_card(
-                    &sign_data.data,
-                    pin.as_bytes(),
-                    Some(card_ident),
-                ),
-            };
-
-            match result {
+            match key.authenticate(&reader.name, &pin, &sign_data.algorithm, &sign_data.data) {
                 Ok(raw_sig) => {
-                    if let Ok(mut cache) = self.cache.lock() {
-                        cache.store(card_ident, pin);
+                    let signature = self.card_sig_to_ssh(&request.pubkey, &raw_sig, &sign_data)?;
+                    if let Err(e) = reader.remember_pin(key, pin, &self.cache) {
+                        log::warn!("Cannot cache OpenPGP PIN: {e:#}");
                     }
-                    return self.card_sig_to_ssh(&request.pubkey, &raw_sig, &sign_data);
+                    return Ok(signature);
                 }
                 Err(e) => {
-                    last_error = e.to_string();
-                    log::warn!(
-                        "Card auth attempt {}/{} failed: {}",
-                        attempt + 1,
-                        MAX_PIN_RETRIES,
-                        last_error
-                    );
+                    log::error!("OpenPGP authentication failed: {e:#}");
+                    if let Some(openpgp_card::Error::CardStatus(StatusBytes::PasswordNotChecked(
+                        remaining,
+                    ))) = e.downcast_ref()
+                    {
+                        self.cache
+                            .lock()
+                            .map_err(|_| AgentError::Failure)?
+                            .remove(card_ident);
+                        if *remaining == 0 || std::env::var_os("TUMPA_PASSPHRASE").is_some() {
+                            break;
+                        }
+                    } else {
+                        reader
+                            .clear_openpgp(&self.cache)
+                            .map_err(|_| AgentError::Failure)?;
+                        break;
+                    }
                 }
             }
         }
 
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.remove(card_ident);
-        }
-        log::error!(
-            "Card auth failed after {} attempts: {}",
-            MAX_PIN_RETRIES,
-            last_error
-        );
         Err(AgentError::Failure)
     }
 
@@ -520,34 +391,30 @@ impl TumpaBackend {
         }
     }
 
-    async fn sign_with_software_key(
+    fn sign_with_software_key(
         &self,
         key_data: &[u8],
         fingerprint: &str,
         key_description: &str,
         request: &SignRequest,
     ) -> Result<Signature, AgentError> {
+        let sign_data = prepare_sign_data(request).ok_or(AgentError::Failure)?;
         let passphrase = {
             let cache = self.cache.lock().map_err(|_| AgentError::Failure)?;
             cache.get(fingerprint).cloned()
         };
 
+        let prompted = passphrase.is_none();
         let passphrase = match passphrase {
             Some(p) => p,
             None => {
                 let desc = format!("Enter passphrase for SSH key {}", key_description);
-                let pass = pinentry::get_passphrase(&desc, "Passphrase", None).map_err(|e| {
+                pinentry::get_passphrase(&desc, "Passphrase", None).map_err(|e| {
                     log::error!("Failed to get passphrase: {}", e);
                     AgentError::Failure
-                })?;
-
-                let mut cache = self.cache.lock().map_err(|_| AgentError::Failure)?;
-                cache.store(fingerprint, pass.clone());
-                pass
+                })?
             }
         };
-
-        let sign_data = prepare_sign_data(request).ok_or(AgentError::Failure)?;
 
         let result =
             wecanencrypt::ssh_sign_raw(key_data, &sign_data.data, &passphrase, sign_data.hash_alg)
@@ -559,7 +426,7 @@ impl TumpaBackend {
                     AgentError::Failure
                 })?;
 
-        match result {
+        let signature = match result {
             wecanencrypt::SshSignResult::Ed25519(sig_bytes) => {
                 Signature::new(Algorithm::Ed25519, sig_bytes).map_err(AgentError::other)
             }
@@ -576,7 +443,12 @@ impl TumpaBackend {
             wecanencrypt::SshSignResult::Rsa(sig_bytes) => {
                 Signature::new(sign_data.algorithm, sig_bytes).map_err(AgentError::other)
             }
+        }?;
+        if prompted {
+            let mut cache = self.cache.lock().map_err(|_| AgentError::Failure)?;
+            cache.store(fingerprint, passphrase);
         }
+        Ok(signature)
     }
 }
 
@@ -589,25 +461,17 @@ impl TumpaBackend {
     /// cached passphrase when available; otherwise pinentry prompts
     /// (up to 3 attempts) and the passphrase is cached only after a
     /// successful decrypt.
-    async fn sign_with_disk_key(
+    fn sign_with_disk_key(
         &self,
         disk_key: &DiskKey,
         request: &SignRequest,
     ) -> Result<Signature, AgentError> {
         log::info!("Signing with on-disk key {}", disk_key.path.display());
 
-        // File I/O on the blocking pool, like scan_disk_keys()
-        let path = disk_key.path.clone();
-        let key = tokio::task::spawn_blocking(move || disk_keys::read_private_key(&path))
-            .await
-            .map_err(|e| {
-                log::error!("Disk key read task failed: {}", e);
-                AgentError::Failure
-            })?
-            .map_err(|e| {
-                log::error!("Failed to read {}: {}", disk_key.path.display(), e);
-                AgentError::Failure
-            })?;
+        let key = disk_keys::read_private_key(&disk_key.path).map_err(|e| {
+            log::error!("Failed to read {}: {}", disk_key.path.display(), e);
+            AgentError::Failure
+        })?;
 
         // The file can change between scan and sign; a swapped key
         // must fail fast here, not after prompting for a passphrase
@@ -623,17 +487,7 @@ impl TumpaBackend {
         }
 
         let key = if key.is_encrypted() {
-            // Blocking pool again: pinentry waits on the user and the
-            // OpenSSH passphrase KDF is bcrypt, neither of which
-            // belongs on an async worker thread.
-            let cache = Arc::clone(&self.cache);
-            let disk_key = disk_key.clone();
-            tokio::task::spawn_blocking(move || Self::decrypt_disk_key(&cache, &disk_key, &key))
-                .await
-                .map_err(|e| {
-                    log::error!("Disk key decrypt task failed: {}", e);
-                    AgentError::Failure
-                })??
+            Self::decrypt_disk_key(&self.cache, disk_key, &key)?
         } else {
             key
         };
@@ -646,9 +500,6 @@ impl TumpaBackend {
 
     /// Decrypt an encrypted on-disk key, prompting via pinentry with
     /// up to 3 attempts. Mirrors the card PIN retry flow.
-    ///
-    /// An associated function rather than a method so the caller can
-    /// move it onto the blocking pool without capturing `self`.
     fn decrypt_disk_key(
         cache: &Mutex<CredentialCache>,
         disk_key: &DiskKey,

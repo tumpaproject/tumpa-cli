@@ -1,11 +1,9 @@
 //! Decide whether a card op is going to block on a physical touch, and
 //! post a notification banner if so.
 //!
-//! Called from each card-aware dispatch site (sign / decrypt / sign+encrypt
-//! sign-leg / SSH auth) right after the card has been identified and before
-//! the libtumpa primitive is invoked. The libtumpa primitive opens its own
-//! PCSC transaction; we open a transient one here, query the User Interaction
-//! Flag, then drop it — there is no overlap, so no PCSC contention.
+//! OpenPGP signing and decryption query the User Interaction Flag in a
+//! short transaction before libtumpa opens its own. SSH uses its own
+//! reader-specific connection for both discovery and authentication.
 //!
 //! Platform-dispatch for the actual banner-posting lives in `crate::notify`;
 //! this module is platform-agnostic and runs the same UIF-decision logic on
