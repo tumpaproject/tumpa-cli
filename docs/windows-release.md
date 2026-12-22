@@ -112,7 +112,9 @@ The actual HARICA module and Windows trust chain still require this check.
 
 1. Bump `Cargo.toml` and `Cargo.lock`, update the changelog and tag the
    reviewed commit. The Publish workflow expects a stable `vMAJOR.MINOR.PATCH`
-   tag. **Pushing it also starts crates.io publication.** Use a new version.
+   tag. **Pushing the tag triggers the release workflow.** It publishes
+   to crates.io as its final step, after all builds, Windows attestation,
+   and creation of the GitHub release draft succeed. Use a new version.
 2. Wait for the Publish run to succeed. Record its numeric ID from the
    `/actions/runs/ID` URL. Check out the exact tag on Fedora.
 3. Supply `GH_TOKEN` through your credential manager. Download needs Actions,

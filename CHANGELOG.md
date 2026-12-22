@@ -4,6 +4,17 @@ All notable changes to tumpa-cli are documented in this file.
 Older releases (before 0.6.1) are documented by their git tags and
 commit history.
 
+## [0.6.6] - 2026-12-22
+
+### Changed
+
+- Bumped the version to 0.6.6 for release workflow changes only.
+  The workflow now publishes to crates.io as its final step, after all
+  platform builds, Windows attestation, and GitHub release draft creation
+  succeed.
+- macOS releases now provide separate Intel and Apple Silicon archives.
+  The universal archive has been removed.
+
 ## [0.6.5] - 2026-12-22
 
 ### Security
