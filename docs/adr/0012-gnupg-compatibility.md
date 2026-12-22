@@ -78,6 +78,11 @@ bytes. These changes require no database migration. A previously lost
 revocation must be imported again from the original source.
 
 The CLI still creates symmetric and public-key messages separately.
-GnuPG tag 20 OCB support is limited to passphrase decryption. Tests
-exercise both CLI import paths and compare listings, public exports,
-restored keys and decrypted bytes with GnuPG in disposable homes.
+For GnuPG tag 20 OCB messages, use rPGP's explicit GnuPG AEAD option
+with a message passphrase or a local v4 secret key. Keep unauthenticated
+legacy decryption disabled. The smartcard backend lacks this option,
+so skip card prompts for tag 20. Finish authenticated reads before
+publishing plaintext or caching a password.
+
+Tests exercise both CLI import paths and compare listings, public
+exports, restored keys and decrypted bytes with GnuPG in disposable homes.

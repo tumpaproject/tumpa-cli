@@ -1,11 +1,11 @@
 //! GPG-shape decrypt wrapper.
 //!
-//! All key resolution + card / software decrypt primitives live in
-//! `libtumpa::decrypt`. This module owns the file/stdin I/O, the pinentry
+//! `libtumpa::decrypt` handles key resolution and standard OpenPGP messages.
+//! This module owns GnuPG tag 20 software decryption, I/O, the pinentry
 //! prompts, the card-first dispatch glue, and the `gpg --decrypt
 //! --list-only` shape that `pass` greps for.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -13,11 +13,13 @@ use libtumpa::decrypt as ltd;
 use libtumpa::decrypt::DecryptVerifyOutcome;
 use libtumpa::verify::sanitize_uid_for_status;
 use libtumpa::{Passphrase, Pin};
+use pgp::composed::{DecryptionOptions, Deserializable, Edata, Message, SignedSecretKey, TheRing};
+use pgp::types::{KeyDetails, KeyVersion, Password};
 use zeroize::Zeroizing;
 
 use crate::card_touch::{self, Op as TouchOp};
 use crate::gpg::io::{read_input, write_output};
-use crate::gpg::sign::{verify_card_pin, verify_software_passphrase, CardPinError};
+use crate::gpg::sign::{verify_card_pin, CardPinError};
 use crate::gpg::{primary_uid, symmetric};
 use crate::pinentry;
 use crate::store;
@@ -94,20 +96,36 @@ pub fn decrypt_with_options(
     let symmetric::Recipients {
         key_ids,
         passphrase,
+        message,
     } = inspect(&ciphertext, &mut status_out)?;
     // An explicit message password selects the SKESK on mixed messages.
     // Otherwise keep the normal card/software path for visible recipients.
-    let envelope = passphrase.filter(|_| key_ids.is_empty() || options.passphrase.is_some());
-    let symmetric = envelope.is_some();
-    let decrypted = if let Some(envelope) = envelope {
-        symmetric::decrypt(envelope, &options, verify, keystore_path, &mut status_out)
+    let password = passphrase.filter(|_| key_ids.is_empty() || options.passphrase.is_some());
+    let symmetric = password.is_some();
+    let decrypted = if let Some(recipient) = password {
+        symmetric::decrypt(
+            message,
+            recipient,
+            &options,
+            verify,
+            keystore_path,
+            &mut status_out,
+        )
     } else {
         anyhow::ensure!(
             options.passphrase.is_none(),
             "Explicit passphrase options require a symmetric message"
         );
         let keystore = store::open_keystore(keystore_path)?;
-        if verify {
+        if matches!(
+            &message,
+            Message::Encrypted {
+                edata: Edata::GnupgAeadData { .. },
+                ..
+            }
+        ) {
+            decrypt_gnupg_aead(message, &keystore, &key_ids, verify)
+        } else if verify {
             decrypt_verify_for_keys(&ciphertext, &keystore, &key_ids)
         } else {
             decrypt_for_keys(&ciphertext, &keystore, &key_ids).map(|plaintext| {
@@ -138,6 +156,72 @@ pub fn decrypt_with_options(
         writeln!(status_out, "[GNUPG:] END_DECRYPTION")?;
     }
     result
+}
+
+/// GnuPG tag 20 requires an explicit rPGP opt-in. The card backend
+/// cannot decrypt it, so only prompt for a matching local v4 secret.
+fn decrypt_gnupg_aead(
+    message: Message<'_>,
+    keystore: &wecanencrypt::KeyStore,
+    key_ids: &[String],
+    verify: bool,
+) -> Result<ltd::DecryptVerifyResult> {
+    for id in key_ids {
+        let (data, info) = match libtumpa::store::resolve_recipient(keystore, id) {
+            Ok((data, info)) => (Zeroizing::new(data), info),
+            Err(libtumpa::Error::KeyNotFound(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if !info.is_secret || info.key_version != KeyVersion::V4 {
+            continue;
+        }
+        let (key, _) = SignedSecretKey::from_reader_single(data.as_slice())?;
+        let local = |key_id: &[u8], params: &pgp::types::SecretParams| {
+            hex::encode_upper(key_id) == *id && crate::keystore::has_local_secret(params)
+        };
+        let primary = &key.primary_key;
+        if !local(primary.legacy_key_id().as_ref(), primary.secret_params())
+            && !key
+                .secret_subkeys
+                .iter()
+                .any(|sk| local(sk.key.legacy_key_id().as_ref(), sk.key.secret_params()))
+        {
+            continue;
+        }
+        let desc = format!(
+            "Enter passphrase to decrypt with key {}",
+            primary_uid(&info)
+        );
+        let pass = pinentry::get_passphrase(&desc, "Passphrase", Some(&info.fingerprint))?;
+        let password = Password::from(pass.as_str());
+        let ring = TheRing {
+            secret_keys: vec![&key],
+            key_passwords: vec![&password],
+            decrypt_options: DecryptionOptions::new().enable_gnupg_aead(),
+            ..Default::default()
+        };
+        // Finish authentication before releasing any bytes or caching a password.
+        let mut plaintext = Zeroizing::new(Vec::new());
+        let decrypted = message
+            .decrypt_the_ring(ring, true)
+            .and_then(|(msg, _)| msg.decompress())
+            .and_then(|mut msg| {
+                msg.read_to_end(&mut plaintext)?;
+                Ok(msg)
+            })
+            .map_err(|_| {
+                pinentry::clear_cached_passphrase(&info.fingerprint);
+                anyhow::anyhow!("Decryption failed")
+            })?;
+        let outcome = if verify && decrypted.is_signed() {
+            symmetric::verify_signature(&decrypted, &plaintext, keystore)?
+        } else {
+            DecryptVerifyOutcome::Unsigned
+        };
+        pinentry::cache_passphrase(&info.fingerprint, &pass);
+        return Ok(ltd::DecryptVerifyResult { plaintext, outcome });
+    }
+    anyhow::bail!("GnuPG tag 20 decryption requires a local v4 secret key")
 }
 
 fn decrypt_for_keys(
@@ -204,16 +288,6 @@ fn try_decrypt_on_card(
     }
 }
 
-/// For a subkey-only backup the primary cannot be unlocked. In that case
-/// libtumpa checks the password on the addressed secret subkey during
-/// decryption. Both software paths cache only after successful decryption.
-fn verify_decryption_passphrase(data: &[u8], pass: &Passphrase, fp: &str) -> Result<()> {
-    if !crate::keystore::primary_is_stub(data)? {
-        verify_software_passphrase(data, pass, fp)?;
-    }
-    Ok(())
-}
-
 /// Software fallback: find a secret key in the keystore for one of the
 /// recipient key IDs, prompt for its passphrase, and decrypt.
 fn decrypt_with_software(
@@ -240,7 +314,6 @@ fn decrypt_with_software(
     // expects directly without a plaintext `to_string()` copy.
     let passphrase: Passphrase =
         pinentry::get_passphrase(&desc, "Passphrase", Some(&key_info.fingerprint))?;
-    verify_decryption_passphrase(&key_data, &passphrase, &key_info.fingerprint)?;
 
     match ltd::decrypt_with_key(&key_data, ciphertext, &passphrase) {
         Ok(z) => {
@@ -387,7 +460,6 @@ fn decrypt_and_verify_with_software(
     );
     let passphrase: Passphrase =
         pinentry::get_passphrase(&desc, "Passphrase", Some(&key_info.fingerprint))?;
-    verify_decryption_passphrase(&key_data, &passphrase, &key_info.fingerprint)?;
 
     match ltd::decrypt_and_verify_with_key(keystore, &key_data, ciphertext, &passphrase) {
         Ok(r) => {

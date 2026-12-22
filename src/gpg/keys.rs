@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -9,12 +10,14 @@ use pgp::composed::SignedPublicKey;
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::packet::{Signature, SignatureType};
 use pgp::ser::Serialize;
-use pgp::types::{KeyDetails, KeyVersion, PublicParams, Tag};
+use pgp::types::{Fingerprint, KeyDetails, KeyVersion, PublicParams, Tag};
 use rsa_pgp::traits::PublicKeyParts;
 use wecanencrypt::{KeyInfo, KeyStore, KeySummary, KeyType};
 
 use super::io::write_output;
-use crate::keystore::{checked_public_key, import_keys, public_key, read_keys, Change, KeyInput};
+use crate::keystore::{
+    checked_public_key, import_keys, public_key, read_keys, secret_listing, Change, KeyInput,
+};
 use crate::store;
 
 /// Keep diagnostics off stdout so a pipe carries only the requested data
@@ -530,11 +533,21 @@ pub fn list_keys(
     };
     for summary in keys {
         let (raw, key) = store.get_key(&summary.fingerprint)?;
-        let certificate = public_key(raw)?;
+        let (certificate, available) = if secret {
+            secret_listing(raw)?
+        } else {
+            (public_key(raw)?, HashSet::new())
+        };
         if !queries.is_empty() {
             writeln!(status, "[GNUPG:] KEY_CONSIDERED {} 0", key.fingerprint)?;
         }
-        listing.write(&mut out, &key, &certificate, secret, KeySource::Keystore)?;
+        listing.write(
+            &mut out,
+            &key,
+            &certificate,
+            secret,
+            KeySource::Keystore(available),
+        )?;
     }
     Ok(())
 }
@@ -547,7 +560,21 @@ pub struct KeyListing {
 
 enum KeySource {
     File,
-    Keystore,
+    Keystore(HashSet<Fingerprint>),
+}
+
+impl KeySource {
+    // File inspection does not consult the user's keystore. Mark its
+    // secret packets as unavailable, just as GnuPG does in an empty home.
+    fn markers(&self, secret: bool, packet: &impl KeyDetails) -> (&'static str, &'static str) {
+        if !secret {
+            (" ", "")
+        } else if matches!(self, Self::Keystore(local) if local.contains(&packet.fingerprint())) {
+            (" ", "::+:")
+        } else {
+            ("#", "::#:")
+        }
+    }
 }
 
 impl KeyListing {
@@ -564,13 +591,11 @@ impl KeyListing {
         } else {
             ("pub", "sub")
         };
-        // File inspection has no local trust or agent state. GnuPG marks
-        // unavailable secret keys with '#' in the label or colon field 15.
-        let (uid_validity, marker, token) = match source {
-            KeySource::File if secret => ("", "#", "::#:"),
-            KeySource::File => ("", " ", ""),
-            KeySource::Keystore => ("[ unknown]", " ", ""),
+        let uid_validity = match source {
+            KeySource::File => "",
+            KeySource::Keystore(_) => "[ unknown]",
         };
+        let (marker, token) = source.markers(secret, &certificate.primary_key);
         let fingerprint = |fp: &str| format_fingerprint(fp, self.grouped);
         let colons = self.colons;
         let (name, bits, algo) = algorithm(&certificate.primary_key);
@@ -618,6 +643,7 @@ impl KeyListing {
         }
         // Include expired and revoked subkeys so metadata stays in packet order.
         for (sk, packet) in key.subkeys.iter().zip(&certificate.public_subkeys) {
+            let (marker, token) = source.markers(secret, packet);
             let (name, bits, algo) = algorithm(packet);
             let caps = capability(sk.key_type);
             let revoked = key.is_revoked || sk.is_revoked;

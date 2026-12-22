@@ -1,9 +1,8 @@
 # systemd user units for tumpa-cli
 
-Three ready-to-use **user-scoped** units for running the `tcli` agent at
-login on Linux. Pick one variant — they are mutually exclusive via
-`Conflicts=`, so systemd will stop whichever is running before it
-starts a different one.
+Choose a **user service** to run at login on Linux. The combined unit
+conflicts with each single-purpose unit. Disable the previous unit
+when switching so only the selected service starts at login.
 
 | Unit                          | Runs                       | GPG socket            | SSH socket                              |
 |-------------------------------|----------------------------|-----------------------|-----------------------------------------|
@@ -15,6 +14,12 @@ starts a different one.
 
 ## Install
 
+The Debian package installs the units in `/usr/lib/systemd/user/`
+with `/usr/bin/tcli`. Skip to [enabling the service](#enable-the-combined-agent-recommended).
+A copy in `~/.config/systemd/user/` overrides the packaged unit.
+
+For a Cargo installation, run from the source checkout:
+
 ```bash
 mkdir -p ~/.config/systemd/user
 cp contrib/systemd/*.service ~/.config/systemd/user/
@@ -23,7 +28,7 @@ systemctl --user daemon-reload
 
 ## Adjust the binary path
 
-Every unit calls `%h/.cargo/bin/tcli`, which is where `cargo install
+The source units call `%h/.cargo/bin/tcli`, which is where `cargo install
 tumpa-cli` puts the binary. If yours is elsewhere (`/usr/local/bin/tcli`,
 `/usr/bin/tcli`, a pkgsrc path, …), edit the `ExecStart=` line:
 
@@ -55,8 +60,21 @@ systemctl --user enable --now tumpa-gpg-agent.service   # GPG only
 systemctl --user enable --now tumpa-ssh-agent.service   # SSH only
 ```
 
-Swapping between variants is safe — `Conflicts=` makes systemd stop
-the currently-running one first.
+## Cache lifetime
+
+`tcli agent` checks for expired entries once a minute. The default
+lifetime is 1800 seconds (30 minutes). To set two hours for the combined
+Debian service, run `systemctl --user edit tumpa-agent.service` and add:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/tcli agent --ssh --cache-ttl 7200
+```
+
+For a Cargo installation, use `%h/.cargo/bin/tcli` in the drop-in.
+Run `systemctl --user restart tumpa-agent.service` to apply the change.
+Restarting clears cached credentials.
 
 ## Point your shell at the SSH socket
 
@@ -98,6 +116,17 @@ prompt and puts your passphrase in a file readable by anyone who
 compromises your account.
 
 ## Troubleshooting
+
+**`ssh-add` reports a missing socket.**
+`tcli socket ssh` prints the expected path even if the agent is down.
+Check `systemctl --user cat tumpa-agent.service` and the user journal.
+If the service exits with status 2 and rejects `--cache-ttl`, check
+that `agent` precedes the options. On Debian, see
+[restoring the packaged unit](../../docs/debian.md#a-local-service-overrides-the-packaged-unit).
+
+**A smart card is missing from `ssh-add -l`.**
+Run `tcli card status`. If another process has exclusive access, see
+[Smartcard reader busy](../../docs/usage.md#smartcard-reader-busy).
 
 **Service fails immediately with `Failed to bind …agent.sock`.**
 An earlier `tcli agent` is still running, or another agent left a

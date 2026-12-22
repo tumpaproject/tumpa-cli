@@ -15,6 +15,17 @@ First import the required keys with
 Run
 .B tpass \-\-help
 for available commands.
+.SH SIGNED COMMITS
+Git selects the commit signing key separately from the encryption
+recipients in
+.IR .gpg\-id .
+To select a signer for the password store only, run
+.B tpass git config \-\-local user.signingkey
+.IR FINGERPRINT .
+If signing fails, the encrypted edit may already be staged.
+Check
+.B tpass git status \-\-short
+before retrying the commit.
 .SH EXAMPLES
 .nf
 tpass init FINGERPRINT
@@ -33,4 +44,5 @@ Default keystore. Override with
 .SH SEE ALSO
 .BR tcli (1),
 .BR tclig (1),
-.BR update\-alternatives (1)
+.BR update\-alternatives (1),
+.BR tumpa\-agent (7)

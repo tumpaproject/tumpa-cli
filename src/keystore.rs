@@ -2,6 +2,7 @@ mod keyring;
 
 use keyring::read_keyring;
 pub(crate) use keyring::KeyInput;
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,7 @@ use anyhow::{ensure, Context, Result};
 use libtumpa::verify::sanitize_uid_for_status;
 use pgp::composed::{PublicOrSecret, SignedPublicKey};
 use pgp::ser::Serialize;
-use pgp::types::{KeyDetails, KeyVersion, S2kParams, SecretParams, StringToKey, Tag};
+use pgp::types::{Fingerprint, KeyDetails, KeyVersion, S2kParams, SecretParams, StringToKey, Tag};
 use wecanencrypt::KeyStore;
 use zeroize::Zeroizing;
 
@@ -61,7 +62,7 @@ impl KeyCounts {
             subkeys: public.len() + secret.len(),
             signatures,
             revocations: details.revocation_signatures.len(),
-            secrets: secret_count(key),
+            secrets: local_secrets(key).count(),
         }
     }
 
@@ -294,7 +295,7 @@ pub(crate) fn checked_public_key(key: PublicOrSecret) -> Result<SignedPublicKey>
 }
 
 fn import_one_key(keystore: &KeyStore, key: PublicOrSecret) -> Result<ImportedKey> {
-    let secret = secret_count(&key) > 0;
+    let secret = local_secrets(&key).next().is_some();
     let data = Zeroizing::new(key.to_bytes()?);
     checked_public_key(key)?;
     let info = wecanencrypt::parse_key_bytes(&data, false)?;
@@ -332,22 +333,38 @@ fn is_gnu_stub(params: &SecretParams) -> bool {
         if matches!(unknown.as_ref(), [0, b'G', b'N', b'U', 1 | 2, ..]))
 }
 
-pub(crate) fn primary_is_stub(raw: &[u8]) -> Result<bool> {
-    Ok(
-        matches!(stored_key(raw)?, PublicOrSecret::Secret(k) if is_gnu_stub(k.primary_key.secret_params())),
-    )
+pub(crate) fn has_local_secret(params: &SecretParams) -> bool {
+    match params {
+        SecretParams::Plain(_) => true,
+        SecretParams::Encrypted(p) => !is_gnu_stub(params) && !p.data().is_empty(),
+    }
 }
 
-fn secret_count(key: &PublicOrSecret) -> usize {
-    let PublicOrSecret::Secret(key) = key else {
-        return 0;
+fn local_secrets(key: &PublicOrSecret) -> impl Iterator<Item = Fingerprint> + '_ {
+    let secret = match key {
+        PublicOrSecret::Secret(key) => Some(key),
+        PublicOrSecret::Public(_) => None,
     };
-    usize::from(!is_gnu_stub(key.primary_key.secret_params()))
-        + key
-            .secret_subkeys
-            .iter()
-            .filter(|sk| !is_gnu_stub(sk.key.secret_params()))
-            .count()
+    secret.into_iter().flat_map(|key| {
+        let primary = &key.primary_key;
+        has_local_secret(primary.secret_params())
+            .then(|| primary.fingerprint())
+            .into_iter()
+            .chain(
+                key.secret_subkeys
+                    .iter()
+                    .filter(|sk| has_local_secret(sk.key.secret_params()))
+                    .map(|sk| sk.key.fingerprint()),
+            )
+    })
+}
+
+/// Keep only the fingerprints of locally available secrets for -K.
+/// The public view alone cannot distinguish stubs from usable packets.
+pub(crate) fn secret_listing(raw: Vec<u8>) -> Result<(SignedPublicKey, HashSet<Fingerprint>)> {
+    let key = stored_key(&Zeroizing::new(raw))?;
+    let available = local_secrets(&key).collect();
+    Ok((into_public(key), available))
 }
 
 /// wecanencrypt retains the destination secret packets on a fingerprint
@@ -374,7 +391,7 @@ fn restore_stubs(merged: &mut PublicOrSecret, incoming: &[u8]) -> Result<bool> {
     );
     let mut changed = false;
     if is_gnu_stub(key.primary_key.secret_params())
-        && !is_gnu_stub(update.primary_key.secret_params())
+        && has_local_secret(update.primary_key.secret_params())
     {
         key.primary_key = update.primary_key;
         changed = true;
@@ -383,7 +400,7 @@ fn restore_stubs(merged: &mut PublicOrSecret, incoming: &[u8]) -> Result<bool> {
         if is_gnu_stub(sub.key.secret_params()) {
             if let Some(real) = update.secret_subkeys.iter().find(|sk| {
                 sk.key.fingerprint() == sub.key.fingerprint()
-                    && !is_gnu_stub(sk.key.secret_params())
+                    && has_local_secret(sk.key.secret_params())
             }) {
                 sub.key = real.key.clone();
                 changed = true;

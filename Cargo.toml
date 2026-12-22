@@ -46,13 +46,14 @@ default = []
 experimental = []
 
 [dependencies]
-wecanencrypt = { version = "0.19", features = ["keystore", "card-pcsc", "network", "pqc"] }
-libtumpa = { version = "0.5", features = ["card", "network"] }
+wecanencrypt = { version = "0.19.1", features = ["keystore", "card-pcsc", "network", "pqc"] }
+libtumpa = { version = "0.5.1", features = ["card", "network"] }
 # Must match wecanencrypt's pgp dependency exactly -- both crates parse
 # detached signatures using pgp::composed::DetachedSignature, and a version
 # mismatch could cause parser disagreement (see verify.rs dual-parse note).
 pgp = "0.23.0"
 rand = "0.10"
+pcsc = "2.9"
 tempfile = "3"
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"

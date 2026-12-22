@@ -457,6 +457,12 @@ tclig -K --with-colons --fingerprint
 Both retain `tclig`'s colon output by default. A filtered listing with
 no matches exits with status 2.
 
+In a stored secret-key listing, field 15 of each `sec` and `ssb` record
+is `+` for local secret material or `#` when it is unavailable locally.
+For example, after importing a GnuPG subkey-only backup, `tclig -K
+--fingerprint` shows `sec#` for the offline primary and `ssb` for a local
+subkey. Importing the full backup restores the primary.
+
 ### Using a different keystore
 
 ```
@@ -546,12 +552,11 @@ git log --pretty="format:%H %G?"
 
 ### How it works
 
-When git calls `tclig` for signing, it:
-
-1. Checks if a connected OpenPGP card holds the signing key
-2. If yes, signs using the card (prompts for card PIN via pinentry)
-3. If no card, signs using the software key from the keystore
-   (prompts for passphrase via pinentry)
+`tclig` tries a matching OpenPGP card first. A rejected PIN stops
+signing. If the card is unavailable or a card operation fails, software
+signing is possible only when the selected signing key has local secret
+material. A software signing subkey can work with an offline primary.
+A card-only signer never prompts for a software passphrase.
 
 For verification, `tclig` looks up the signer's key in the keystore
 by fingerprint or key ID extracted from the signature. A valid signature
@@ -836,6 +841,18 @@ tpass git log
 tpass git push
 ```
 
+Git selects the commit signer independently of the encryption recipients
+in `.gpg-id`. To use a different key in the store, replace `FINGERPRINT`
+with its fingerprint from `tcli list`:
+
+```sh
+tpass git config --local user.signingkey FINGERPRINT
+```
+
+If signing fails, run `tpass git status --short`. The encrypted edit
+may already be staged. After fixing the [signing error](#git-says-failed-to-sign-the-data),
+review the staged files before running `tpass git commit -S`.
+
 ### Reencryption
 
 When you change the keys with `tpass init`, all passwords under that
@@ -1011,6 +1028,10 @@ Produce ASCII-armored output:
 tclig -e -a -r <FINGERPRINT> -o secret.asc document.txt
 ```
 
+Use `--status-fd` to receive `KEY_CONSIDERED`, `BEGIN_ENCRYPTION` and
+`END_ENCRYPTION` on a separate descriptor. The last record appears only
+after the ciphertext has been written successfully.
+
 ### Passphrase encryption
 
 `tclig --symmetric` (`-c`) uses AES-256 with integrity protection and
@@ -1076,9 +1097,11 @@ integrity-checked SEIPDv1 ciphertext to 1 GiB.
 
 On Unix, passphrase decryption converts CRLF to LF for OpenPGP text
 and UTF-8 literal data after any signature check. Binary data stays
-byte-for-byte intact. GnuPG's OCB format (packet tag 20) is supported
-for passphrase decryption. The public-key backend cannot currently
-decrypt that format.
+byte-for-byte intact. GnuPG's OCB format (packet tag 20) works with a
+message passphrase or a local v4 secret key, including a secret subkey
+with an offline primary. The smartcard backend cannot decrypt tag 20
+messages. For these messages, `--verify-decrypt` checks a single inner
+signature.
 
 ### Decrypting
 
@@ -1290,9 +1313,9 @@ email-based key selection, sane defaults, sensible exit codes.
 
 ## Agent (passphrase cache + SSH)
 
-`tcli agent` runs a daemon that caches passphrases for GPG operations
-and optionally serves as an SSH agent. This eliminates repeated
-passphrase prompts when signing commits, decrypting passwords, etc.
+`tcli agent` caches passphrases and user PINs for Tumpa and optionally
+serves SSH clients. Its cache socket uses Tumpa's own protocol.
+Applications that use the GnuPG Assuan agent protocol need `gpg-agent`.
 
 ### GPG passphrase caching only
 
@@ -1300,10 +1323,8 @@ passphrase prompts when signing commits, decrypting passwords, etc.
 tcli agent
 ```
 
-When the agent is running, `tcli`, `tclig`, and `tpass` all check it
-for cached passphrases before prompting via pinentry. Passphrases
-obtained from pinentry are automatically stored in the agent for
-reuse.
+`tcli`, `tclig` and `tpass` check the cache before prompting via
+pinentry. They cache credentials after a successful operation.
 
 ### GPG + SSH agent
 
@@ -1509,10 +1530,9 @@ appear "unavailable".
 
 #### Linux (systemd user service, recommended)
 
-Ready-made user units ship under
-[`contrib/systemd/`](../contrib/systemd/). Three variants are
-provided and they are mutually exclusive via `Conflicts=`, so
-switching between them is a single `systemctl --user enable --now …`:
+Choose one service. The [Debian package](debian.md#set-up-the-tumpa-agent)
+installs all three in `/usr/lib/systemd/user/` with `/usr/bin/tcli`.
+Local copies in `~/.config/systemd/user/` take precedence.
 
 | Unit                          | Runs                     | GPG cache | SSH agent |
 |-------------------------------|--------------------------|:---:|:---:|
@@ -1520,23 +1540,19 @@ switching between them is a single `systemctl --user enable --now …`:
 | `tumpa-gpg-agent.service`     | `tcli agent`             | ✓   | —   |
 | `tumpa-ssh-agent.service`     | `tcli ssh-agent -H …`    | —   | ✓   |
 
-Install and enable (combined agent shown — swap the unit name for
-the other variants):
+For a Cargo installation, copy the units from the source checkout:
 
 ```bash
 mkdir -p ~/.config/systemd/user
 cp contrib/systemd/tumpa-*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now tumpa-agent.service
 ```
 
-The units call `%h/.cargo/bin/tcli` by default (from
-`cargo install tumpa-cli`). If your binary is elsewhere, edit the
-unit via `systemctl --user edit --full tumpa-agent.service` and
-adjust `ExecStart=`. The systemd-scoped approach handles crash
-restart, clean shutdown, and logging via the journal:
+The source units use `%h/.cargo/bin/tcli`. To enable the combined
+service and check its log:
 
 ```bash
+systemctl --user enable --now tumpa-agent.service
 journalctl --user -u tumpa-agent.service -f
 ```
 
@@ -1688,16 +1704,15 @@ Signature counter : 1234
 PIN retry counter : 3 0 3
 ```
 
-If no card is connected, prints "No OpenPGP card detected."
+If no OpenPGP card is visible, `tcli card status` prints
+`No OpenPGP card detected.` If a reader is locked and no card is
+visible, `tcli card status` and `tcli card list` report
+[Smartcard reader busy](#smartcard-reader-busy) and exit with status 1.
 
 ### How card priority works
 
-For every operation, `tcli` and `tpass` check for a connected card
-first:
-
-1. **Signing:** checks if any connected card holds the signing key.
-   If found, the card performs the signature. Otherwise, the software
-   key is used.
+1. **Signing:** Git, detached signatures, cleartext signatures and
+   sign-and-encrypt use the [card-first signing policy](#git-signing).
 2. **Decryption:** checks if any connected card holds the encryption
    key. If found, prompts for card PIN and decrypts on-card. Otherwise,
    falls back to software key.
@@ -1976,7 +1991,43 @@ the most common causes are (in order):
 4. The keystore has no auth-capable subkey at all. `tcli describe
    <FP>` should list a subkey with `[A]` capability.
 
-### "Failed to enumerate cards" or card errors
+### Smartcard reader busy
+
+Another process has exclusive access to a PC/SC reader. GnuPG's
+`scdaemon` can hold the reader even when `gpg` runs `tclig`.
+To check for a `SharingViolation` without entering a PIN:
+
+```sh
+env RUST_LOG=card_backend_pcsc=warn tcli card status
+```
+
+If GnuPG is installed and no GnuPG card operation is in progress,
+leave the card connected and run as your login user:
+
+```sh
+gpgconf --kill scdaemon
+tcli card status
+```
+
+If the card appears, retry the operation. GnuPG can start `scdaemon`
+again on demand. If the reader stays busy, close other applications
+using the card and check again.
+
+To keep GnuPG for software keys only, add `disable-scdaemon` on its
+own line to `gpg-agent.conf` in the directory printed by
+`gpgconf --list-dirs homedir` (normally `~/.gnupg`). This disables
+GnuPG card operations, including card authentication via `gpg-agent`.
+When GnuPG is idle, apply the setting:
+
+```sh
+gpgconf --kill scdaemon
+gpgconf --reload gpg-agent
+```
+
+On Debian, see [Run without GnuPG agents](debian.md#run-without-gnupg-agents)
+for the optional package removal. Tumpa still needs `pcscd` on Linux.
+
+### Failed to enumerate OpenPGP cards
 
 Make sure `pcscd` is running:
 
@@ -2040,12 +2091,9 @@ export PINENTRY_PROGRAM=/usr/local/bin/pinentry-mac
 
 ### pass says "encryption failed" or "decryption failed"
 
-Enable debug logging to see what `tcli` is doing:
-
-```
-RUST_LOG=debug pass show myentry 2>/tmp/tcli-debug.log
-cat /tmp/tcli-debug.log
-```
+For a card key, check `tcli card status` first. Use the
+[reader diagnostics](#smartcard-reader-busy) for access errors.
+Broad debug logging can expose PINs in smart card commands.
 
 Common causes:
 
@@ -2056,24 +2104,24 @@ Common causes:
 
 ### git says "failed to sign the data"
 
-1. Check that `gpg.program` is set correctly (and points at `tclig`,
-   not `tcli` — `tcli` does not accept GPG flags):
+1. Check the effective settings in the affected repository. Git can
+   invoke `tclig` directly or through Debian's `gpg` alternative.
 
    ```
-   git config --global gpg.program
-   ```
-
-2. Verify `tclig` can sign on its own:
-
-   ```
-   echo test | tclig -bsau <FINGERPRINT>
-   ```
-
-3. Make sure `user.signingkey` matches a key in the keystore:
-
-   ```
-   git config --global user.signingkey
+   git config --show-origin --get gpg.program
+   git config --show-origin --get user.signingkey
    tcli list
+   ```
+
+2. For a card key, run `tcli card status` and check the signature
+   fingerprint. If the reader is busy, [release it](#smartcard-reader-busy).
+
+3. Test the configured key directly. This creates a real signature
+   without creating a commit:
+
+   ```
+   key=$(git config --get user.signingkey)
+   printf 'signing check\n' | tclig -bsau "${key:?set user.signingkey}"
    ```
 
 ### `gpg: unknown option --verify` after upgrading

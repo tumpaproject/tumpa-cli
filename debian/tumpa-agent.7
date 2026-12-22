@@ -1,0 +1,127 @@
+.TH TUMPA\-AGENT 7 "December 2026" "Tumpa"
+.SH NAME
+tumpa\-agent \- configure the Tumpa credential cache and SSH agent
+.SH DESCRIPTION
+Tumpa can cache passphrases and user PINs in memory and provide
+identities to SSH clients.
+The cache uses a Tumpa protocol on
+.IR ~/.tumpa/agent.sock .
+Applications that use GnuPG's Assuan protocol still need
+.BR gpg\-agent (1).
+Tumpa accesses smart cards through PC/SC.
+.SH USER SERVICES
+The Debian package installs the following systemd user services in
+.IR /usr/lib/systemd/user/ .
+Choose one:
+.TP
+.B tumpa\-agent.service
+Credential cache and SSH agent
+.RB ( "tcli agent \-\-ssh" ).
+.TP
+.B tumpa\-gpg\-agent.service
+Credential cache only
+.RB ( "tcli agent" ).
+.TP
+.B tumpa\-ssh\-agent.service
+SSH agent only
+.RB ( "tcli ssh\-agent" ).
+.PP
+To start the combined service now and at login:
+.PP
+.nf
+systemctl \-\-user enable \-\-now tumpa\-agent.service
+.fi
+.SH SSH
+Select the SSH socket in the current shell and list key fingerprints:
+.PP
+.nf
+export SSH_AUTH_SOCK="$(tcli socket ssh)"
+ssh\-add \-l
+.fi
+.PP
+For future systemd user sessions, put this line in
+.I ~/.config/environment.d/tumpa\-ssh\-agent.conf
+and log in again:
+.PP
+.nf
+SSH_AUTH_SOCK=${XDG_RUNTIME_DIR}/tcli\-ssh.sock
+.fi
+.SH CREDENTIAL CACHE
+.B tcli agent
+uses a default cache lifetime of 1800 seconds (30 minutes).
+The agent checks for expired entries once a minute.
+Use
+.B tcli cache clear
+to clear the cache immediately.
+.PP
+To set a two-hour lifetime for the combined service, run
+.B systemctl \-\-user edit tumpa\-agent.service
+and enter this drop-in:
+.PP
+.nf
+[Service]
+ExecStart=
+ExecStart=/usr/bin/tcli agent \-\-ssh \-\-cache\-ttl 7200
+.fi
+.PP
+Apply it with
+.BR "systemctl \-\-user restart tumpa\-agent.service" .
+Restarting clears cached credentials.
+.SH TROUBLESHOOTING
+.SS Missing SSH socket
+.B tcli socket ssh
+prints the default path even when the agent is down.
+Check the loaded unit and its log:
+.PP
+.nf
+systemctl \-\-user cat tumpa\-agent.service
+journalctl \-\-user \-u tumpa\-agent.service \-n 15 \-\-no\-pager
+.fi
+.PP
+A unit in
+.I ~/.config/systemd/user/
+takes precedence over the packaged unit.
+If the service exits with status 2 and rejects
+.BR \-\-cache\-ttl ,
+check that the command starts with
+.BR "/usr/bin/tcli agent" .
+Save any local settings, disable and stop the service, move the local
+unit aside, run
+.BR "systemctl \-\-user daemon\-reload" ,
+then enable and start the packaged service.
+.SS Smartcard reader busy
+Another process has exclusive access to a reader.
+GnuPG's
+.B scdaemon
+can hold the reader even when
+.B gpg
+runs Tumpa.
+When no GnuPG card operation is in progress, run as your own user:
+.PP
+.nf
+gpgconf \-\-kill scdaemon
+tcli card status
+.fi
+.PP
+If this restores access, GnuPG can reclaim the reader on its next card
+request.
+To disable card operations in GnuPG, add
+.B disable\-scdaemon
+to
+.I gpg\-agent.conf
+in the GnuPG home directory (normally
+.IR ~/.gnupg/ ),
+stop any running scdaemon as above and run
+.BR "gpgconf \-\-reload gpg\-agent" .
+This also disables card authentication through GnuPG's SSH agent.
+Keep
+.B pcscd
+available for Tumpa.
+.SH SEE ALSO
+.BR ssh\-add (1),
+.BR systemctl (1),
+.BR tcli (1),
+.BR tclig (1),
+.BR tpass (1),
+.BR environment.d (5),
+.BR pcscd (8)

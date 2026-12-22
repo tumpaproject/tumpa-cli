@@ -35,8 +35,12 @@ commit history.
 - Both import commands preserve verified primary revocations appended
   to a binary certificate and accept standalone revocations for stored
   keys. Reimport the original backup if an earlier import lost a revocation.
-- GnuPG subkey-only backups can decrypt with the available subkey.
+- GnuPG subkey-only backups can sign and decrypt with local subkeys.
   Importing a full backup later restores missing secret key material.
+  `tclig -K` shows which packets have local secret material.
+- GnuPG tag 20 OCB messages can be decrypted with local v4 secret keys.
+- `tclig --encrypt --status-fd` reports the recipients and emits
+  `END_ENCRYPTION` after successfully writing the ciphertext.
 - `tclig` shows revoked identities, marks subkeys of revoked primaries
   as revoked and reports primary key capabilities from verified key flags.
 - `tclig` can decrypt a message addressed to both a key and a passphrase

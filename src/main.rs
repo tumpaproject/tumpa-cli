@@ -266,8 +266,7 @@ fn list_keys(keystore_path: Option<&std::path::PathBuf>) -> anyhow::Result<()> {
 }
 
 fn card_status() -> anyhow::Result<()> {
-    let cards = wecanencrypt::card::list_all_cards()
-        .map_err(|e| anyhow::anyhow!("Failed to enumerate cards: {}", e))?;
+    let cards = tumpa_cli::list_cards::connected_cards()?;
 
     if cards.is_empty() {
         println!("No OpenPGP card detected.");

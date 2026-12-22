@@ -17,6 +17,7 @@ override_dh_auto_test:
 
 execute_after_dh_install:
 	sed -i -e '/^# NOTE: this path assumes/,+1d' \
+		-e 's|^Documentation=|Documentation=man:tumpa-agent(7) |' \
 		-e 's|^ExecStart=%h/.cargo/bin/tcli |ExecStart=/usr/bin/tcli |' \
 		debian/tumpa-cli/usr/lib/systemd/user/tumpa-*.service
 	chmod 0644 debian/tumpa-cli/usr/lib/systemd/user/tumpa-*.service

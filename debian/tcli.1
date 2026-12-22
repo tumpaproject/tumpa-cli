@@ -18,6 +18,17 @@ Run
 for the command list or
 .B tcli command \-\-help
 for details.
+.SH SMART CARDS
+.B tcli card status
+shows the fingerprints and PIN retry counters of accessible cards.
+If no OpenPGP card is visible and a reader is locked,
+.B tcli card status
+and
+.B tcli card list
+report a busy reader and exit unsuccessfully.
+See
+.BR tumpa\-agent (7)
+for reader access and agent setup.
 .SH EXAMPLES
 .nf
 tcli import public.asc
@@ -34,4 +45,5 @@ or
 .BR \-\-keystore .
 .SH SEE ALSO
 .BR tclig (1),
-.BR tpass (1)
+.BR tpass (1),
+.BR tumpa\-agent (7)
