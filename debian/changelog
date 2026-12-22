@@ -1,6 +1,6 @@
-tumpa-cli (0.6.5-1) UNRELEASED; urgency=medium
+tumpa-cli (0.6.6-1) UNRELEASED; urgency=medium
 
   * Build separate tumpa-cli and tpass packages.
   * Register tclig for gpg and gpg2, and tpass for pass.
 
- -- Tumpa Project <mail@kushaldas.in>  Mon, 21 Dec 2026 08:31:23 +0000
+ -- Tumpa Project <mail@kushaldas.in>  Tue, 22 Dec 2026 21:15:00 +0000
