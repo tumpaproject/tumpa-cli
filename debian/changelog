@@ -1,6 +1,7 @@
-tumpa-cli (0.6.6-1) UNRELEASED; urgency=medium
+tumpa-cli (0.6.7-1) unstable; urgency=medium
 
+  * New upstream release with pgp 0.23.1 and updated Rust dependencies.
   * Build separate tumpa-cli and tpass packages.
   * Register tclig for gpg and gpg2, and tpass for pass.
 
- -- Tumpa Project <mail@kushaldas.in>  Tue, 22 Dec 2026 21:15:00 +0000
+ -- Tumpa Project <mail@kushaldas.in>  Wed, 23 Dec 2026 18:59:04 +0000
