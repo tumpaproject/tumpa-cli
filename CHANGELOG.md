@@ -4,6 +4,16 @@ All notable changes to tumpa-cli are documented in this file.
 Older releases (before 0.6.1) are documented by their git tags and
 commit history.
 
+## [0.6.7] - 2026-12-23
+
+### Changed
+
+- Updated `pgp` to 0.23.1. During decryption, it now skips RSA session
+  keys that do not match the message. It also clears more sensitive
+  data from memory.
+- Updated `rtoolbox` to 0.0.7, `thiserror` and `thiserror-impl` to
+  2.0.24, and `uuid` to 1.30.0.
+
 ## [0.6.6] - 2026-12-22
 
 ### Changed
