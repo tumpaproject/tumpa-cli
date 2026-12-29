@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use sha2::Digest;
 use ssh_agent_lib::agent::Session;
 use ssh_agent_lib::error::AgentError;
-use ssh_agent_lib::proto::{Extension, Identity, SignRequest};
+use ssh_agent_lib::proto::{Extension, Identity, PublicCredential, SignRequest};
 use ssh_key::public::KeyData;
 use ssh_key::{Algorithm, Signature};
 
@@ -136,7 +136,7 @@ impl TumpaBackend {
                                     .map(|u| u.value.clone())
                                     .unwrap_or_else(|| key_info.fingerprint.clone());
                                 identities.push(Identity {
-                                    pubkey: parsed_pubkey,
+                                    credential: parsed_pubkey.into(),
                                     comment,
                                 });
                             }
@@ -150,7 +150,7 @@ impl TumpaBackend {
         // newly created keys appear without restarting the agent)
         for disk_key in self.scan_disk_keys() {
             identities.push(Identity {
-                pubkey: disk_key.public,
+                credential: disk_key.public.into(),
                 comment: disk_key.comment,
             });
         }
@@ -158,12 +158,12 @@ impl TumpaBackend {
         let mut seen = HashSet::new();
         let software = identities
             .into_iter()
-            .filter(|id| !self.cards.piv.reserves(&id.pubkey));
+            .filter(|id| !self.cards.piv.reserves(id.credential.key_data()));
         let identities: Vec<_> = cards
             .into_iter()
             .map(|(_, key)| key.identity())
             .chain(software)
-            .filter(|id| seen.insert(id.pubkey.clone()))
+            .filter(|id| seen.insert(id.credential.key_data().clone()))
             .collect();
         log::info!("Returning {} identities", identities.len());
         identities
@@ -175,13 +175,18 @@ impl TumpaBackend {
     /// Once dispatched, a card result is final. Retrying on another reader
     /// or in software could repeat an operation after a timeout or cancel.
     fn sign_request(&self, request: SignRequest) -> Result<Signature, AgentError> {
-        log::debug!("sign request for pubkey {:?}", request.pubkey.algorithm());
+        // The agent advertises plain keys only. Do not silently treat an
+        // SSH certificate as a request for its underlying key.
+        let PublicCredential::Key(pubkey) = &request.credential else {
+            return Err(AgentError::Failure);
+        };
+        log::debug!("sign request for pubkey {:?}", pubkey.algorithm());
 
-        let reserved = self.cards.piv.reserves(&request.pubkey);
+        let reserved = self.cards.piv.reserves(pubkey);
         if reserved
             && (request.flags != 0
                 || !matches!(
-                    request.pubkey,
+                    pubkey,
                     KeyData::Ecdsa(ssh_key::public::EcdsaPublicKey::NistP256(_))
                 ))
         {
@@ -190,9 +195,9 @@ impl TumpaBackend {
         }
 
         let target = self
-            .card_targets(Some(&request.pubkey))
+            .card_targets(Some(pubkey))
             .into_iter()
-            .find(|(_, key)| key.identity().pubkey == request.pubkey);
+            .find(|(_, key)| key.identity().credential == request.credential);
         if let Some((reader, key)) = target {
             let mut connection = reader.operation.lock().map_err(|_| AgentError::Failure)?;
             return match key {
@@ -231,7 +236,7 @@ impl TumpaBackend {
                             wecanencrypt::get_ssh_pubkey(&key_data, Some(comment))
                         {
                             if let Ok(parsed_pubkey) = parse_ssh_pubkey_line(&ssh_pubkey_line) {
-                                if parsed_pubkey == request.pubkey {
+                                if &parsed_pubkey == pubkey {
                                     return self.sign_with_software_key(
                                         &key_data,
                                         &key_info.fingerprint,
@@ -250,7 +255,7 @@ impl TumpaBackend {
         if let Some(disk_key) = self
             .scan_disk_keys()
             .into_iter()
-            .find(|k| k.public == request.pubkey)
+            .find(|k| &k.public == pubkey)
         {
             return self.sign_with_disk_key(&disk_key, &request);
         }
@@ -318,7 +323,8 @@ impl TumpaBackend {
 
             match key.authenticate(&reader.name, &pin, &sign_data.algorithm, &sign_data.data) {
                 Ok(raw_sig) => {
-                    let signature = self.card_sig_to_ssh(&request.pubkey, &raw_sig, &sign_data)?;
+                    let signature =
+                        self.card_sig_to_ssh(request.credential.key_data(), &raw_sig, &sign_data)?;
                     if let Err(e) = reader.remember_pin(key, pin, &self.cache) {
                         log::warn!("Cannot cache OpenPGP PIN: {e:#}");
                     }
@@ -478,7 +484,7 @@ impl TumpaBackend {
         // or handing the client a signature it will reject. The
         // public half of an encrypted key is cleartext, so the check
         // works before any decrypt.
-        if key.public_key().key_data() != &request.pubkey {
+        if key.public_key().key_data() != request.credential.key_data() {
             log::error!(
                 "{} no longer matches the requested public key",
                 disk_key.path.display()
@@ -589,7 +595,7 @@ struct SignData {
 fn prepare_sign_data(request: &SignRequest) -> Option<SignData> {
     use super::{SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512};
 
-    match &request.pubkey {
+    match request.credential.key_data() {
         KeyData::Ed25519(_) => Some(SignData {
             algorithm: Algorithm::Ed25519,
             data: request.data.clone(),

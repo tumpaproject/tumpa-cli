@@ -4,6 +4,29 @@ All notable changes to tumpa-cli are documented in this file.
 Older releases (before 0.6.1) are documented by their git tags and
 commit history.
 
+## [0.6.8] - 2026-12-29
+
+### Changed
+
+- Updated `libtumpa` to 0.5.2 and `wecanencrypt` to 0.20.0. Opening an
+  existing keystore automatically upgrades it to schema v10, rebuilds
+  the subkey index and refreshes cached user IDs, expiry dates and
+  revocation status.
+- Updated `ssh-agent-lib` to 0.6.0 and `keyroost-piv` to 0.18.0. The SSH
+  agent continues to accept signing requests only for plain public keys.
+- Updated `base64`, `flate2`, `rpassword`, `tokio`, `windows-sys` and
+  transitive dependencies.
+
+### Security
+
+- The keystore now indexes only subkeys with verified bindings. Signing
+  subkeys also need a valid back-signature.
+- Software and smartcard decryption now limit decompressed messages to
+  64 MiB. Smartcards report a single error for invalid ciphertext while
+  keeping PIN and connection errors distinct.
+- Web Key Directory lookups now require direct HTTPS and a valid,
+  self-certified user ID matching the requested email address.
+
 ## [0.6.7] - 2026-12-23
 
 ### Changed
