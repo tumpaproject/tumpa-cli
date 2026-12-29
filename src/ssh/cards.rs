@@ -178,11 +178,11 @@ impl Key {
     pub fn identity(&self) -> Identity {
         match self {
             Self::OpenPgp(key, public) => Identity {
-                pubkey: public.clone(),
+                credential: public.clone().into(),
                 comment: format!("card:{}", key.ident),
             },
             Self::Piv(key) => Identity {
-                pubkey: key.ssh(),
+                credential: key.ssh().into(),
                 comment: format!("PIV:{:02X}", key.slot.key_ref()),
             },
         }
@@ -408,7 +408,7 @@ impl Cards {
             let cached = self.snapshot()?;
             if cached
                 .iter()
-                .any(|(_, key)| key.identity().pubkey == *public)
+                .any(|(_, key)| key.identity().credential.key_data() == public)
             {
                 return Ok(cached);
             }

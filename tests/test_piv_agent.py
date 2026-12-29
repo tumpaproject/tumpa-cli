@@ -284,6 +284,7 @@ def exercise(home):
     backup = "82=" + b.fingerprint()
     Path("a.pub").write_bytes(public + b"\n")
     Path("b.pub").write_bytes(b.public() + b"\n")
+    run("ssh-keygen", "-q", "-s", ".ssh/login", "-I", "test", "-V", "+1h", "a.pub")
     Path("pin").write_text("816234\n")
 
     def piv(*args, success=True):
@@ -346,6 +347,9 @@ def exercise(home):
         keys = run("ssh-add", "-L")
         assert keys.count(public) == keys.count(b.public()) == 1
         reject(public, 2)
+        # Only the plain key was advertised. A certificate for the same
+        # key must not prompt for a PIN or trigger a signing operation.
+        reject(Path("a-cert.pub").read_bytes())
         assert not Path("prompts").exists() and a.verifies == a.signatures == 0
         run("ssh-add", "-T", "a.pub")
         # Without metadata, the first command asks the token to sign. Only

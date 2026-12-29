@@ -1,13 +1,12 @@
 [advisories]
 ignore = [
-    # Timing variability. rPGP 0.22 uses crypto-bigint 0.5 through cx448
-    # and elliptic-curve 0.13. Remove when all paths resolve to >= 0.7.6.
+    # SSH ECDSA keys use crypto-bigint 0.5 through elliptic-curve 0.13.
+    # Remove when all paths resolve to >= 0.7.6.
     "RUSTSEC-2026-0387",
-    # AVX-512 scalar multiplication bug. rPGP 0.22, ed25519-dalek 2,
-    # and x25519-dalek 2 require curve25519-dalek 4. Remove at >= 5.1.0.
+    # ssh-key 0.6 uses curve25519-dalek 4 through ed25519-dalek 2.
+    # Remove when RustSec accepts 4.1.4 or all paths use >= 5.1.0.
     "RUSTSEC-2026-0620",
-    # Marvin RSA timing attack. rPGP 0.22 exposes rsa 0.9 keys to the SSH
-    # and card code. Disk-key signing also shares rsa 0.9 with ssh-key.
-    # Remove when all three can use rsa >= 0.10.
+    # Disk-key signing shares rsa 0.9 with ssh-key 0.6. OpenPGP uses
+    # rsa 0.10. Remove when SSH also uses rsa >= 0.10.
     "RUSTSEC-2023-0071",
 ]

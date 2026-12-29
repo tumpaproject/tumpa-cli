@@ -1,3 +1,10 @@
+tumpa-cli (0.6.8-1) unstable; urgency=medium
+
+  * New upstream release with libtumpa 0.5.2 and wecanencrypt 0.20.0.
+  * Refresh Rust dependencies.
+
+ -- Tumpa Project <mail@kushaldas.in>  Tue, 29 Dec 2026 12:10:19 +0000
+
 tumpa-cli (0.6.7-1) unstable; urgency=medium
 
   * New upstream release with pgp 0.23.1 and updated Rust dependencies.
