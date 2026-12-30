@@ -197,8 +197,13 @@ g --s2k-count 65536 --local-user "$fp" --sign --symmetric \
 t --passphrase-file passphrase --verify-decrypt -d signed.gpg \
     2> status | cmp original -
 grep -q '^\[GNUPG:\] GOODSIG ' status
-"$tclig" --homedir "$tmp/empty" --passphrase-file passphrase \
-    --status-fd 3 --verify-decrypt -d signed.gpg 3> status | cmp original -
+if "$tclig" --homedir "$tmp/empty" --passphrase-file passphrase \
+    --status-fd 3 --verify-decrypt -d signed.gpg 3> status > plaintext; then
+    echo "Verified a signature without the signer's public key" >&2
+    exit 1
+fi
+cmp original plaintext
+grep -q 'DECRYPTION_OKAY' status
 grep -q "NO_PUBKEY ${fp: -16}" status
 
 echo "Restore a subkey-only backup and later add the real primary"
