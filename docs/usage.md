@@ -879,7 +879,9 @@ Clipboard support works on:
 - **macOS** — uses `pbcopy` / `pbpaste`
 
 The clipboard is automatically cleared after `PASSWORD_STORE_CLIP_TIME`
-seconds (default: 45). The previous clipboard content is restored.
+seconds (default: 45). The previous clipboard content is restored. The
+password is passed to the background process over a pipe, so it does not
+appear in process listings.
 
 ### Extensions
 

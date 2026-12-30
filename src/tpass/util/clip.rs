@@ -1,6 +1,9 @@
-use std::process::{Command, Stdio};
+use std::io::Write;
+use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result};
+use base64::prelude::{Engine as _, BASE64_STANDARD};
+use zeroize::Zeroizing;
 
 use super::config;
 
@@ -19,8 +22,8 @@ pub fn clip(data: &str, display_name: &str) -> Result<()> {
         .args(["-f", &format!("^{}", sleep_argv0)])
         .status();
 
-    // Snapshot current clipboard content (base64 encoded to handle binary)
-    let before = get_clipboard_base64(&paste_cmd);
+    // Snapshot current clipboard content so it can be restored later
+    let before = get_clipboard(&paste_cmd);
 
     // Copy data to clipboard
     let mut child = Command::new(&copy_cmd[0])
@@ -30,7 +33,6 @@ pub fn clip(data: &str, display_name: &str) -> Result<()> {
         .context("Could not copy data to the clipboard")?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
         stdin.write_all(data.as_bytes())?;
     }
     let status = child.wait()?;
@@ -38,37 +40,15 @@ pub fn clip(data: &str, display_name: &str) -> Result<()> {
         anyhow::bail!("Error: Could not copy data to the clipboard");
     }
 
-    // Spawn background process to clear clipboard after timeout
-    let paste_cmd_str = paste_cmd.join(" ");
-    let copy_cmd_str = copy_cmd.join(" ");
-    // We use a bash background process to match pass behavior exactly
-    let script = format!(
-        r#"
-        sleep {clip_time}
-        now="$({paste_cmd_str} 2>/dev/null | base64)"
-        expected="$(echo -n '{data_escaped}' | base64)"
-        if [ "$now" != "$expected" ]; then
-            before="$now"
-        else
-            before="{before}"
-        fi
-        echo "$before" | base64 -d | {copy_cmd_str}
-        qdbus org.kde.klipper /klipper org.kde.klipper.klipper.clearClipboardHistory 2>/dev/null || true
-        "#,
-        clip_time = clip_time,
-        paste_cmd_str = paste_cmd_str,
-        copy_cmd_str = copy_cmd_str,
-        data_escaped = shell_escape(data),
-        before = before.unwrap_or_default(),
-    );
-
-    Command::new("bash")
-        .args(["-c", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok(); // Best effort — don't fail if background process fails
+    // The timer keeps running after tpass exits.
+    start_clear_timer(
+        &copy_cmd.join(" "),
+        &paste_cmd.join(" "),
+        clip_time,
+        data.as_bytes(),
+        &before,
+    )
+    .context("Copied to the clipboard, but could not start the timer that clears it")?;
 
     println!(
         "Copied {} to clipboard. Will clear in {} seconds.",
@@ -76,6 +56,51 @@ pub fn clip(data: &str, display_name: &str) -> Result<()> {
     );
 
     Ok(())
+}
+
+/// Start the background process that restores the clipboard after the timeout.
+///
+/// Other local users can read process arguments, so the password and the
+/// previous clipboard content go through stdin and never into the script:
+/// the base64 password is on the first line, the base64 previous content
+/// follows. Inside the script only shell builtins receive them as arguments.
+fn start_clear_timer(
+    copy_cmd: &str,
+    paste_cmd: &str,
+    clip_time: u64,
+    data: &[u8],
+    before: &[u8],
+) -> Result<Child> {
+    let script = format!(
+        r#"
+        IFS= read -r expected
+        before="$(cat)"
+        sleep {clip_time}
+        now="$({paste_cmd} 2>/dev/null | base64 | tr -d '\n')"
+        if [ "$now" != "$expected" ]; then
+            before="$now"
+        fi
+        printf '%s\n' "$before" | base64 -d | {copy_cmd}
+        qdbus org.kde.klipper /klipper org.kde.klipper.klipper.clearClipboardHistory 2>/dev/null || true
+        "#
+    );
+
+    let mut child = Command::new("bash")
+        .args(["-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let expected = Zeroizing::new(BASE64_STANDARD.encode(data));
+    let before = Zeroizing::new(BASE64_STANDARD.encode(before));
+    // Dropping stdin at the end of this block lets the script continue.
+    if let Some(mut stdin) = child.stdin.take() {
+        for part in [expected.as_bytes(), b"\n", before.as_bytes()] {
+            stdin.write_all(part)?;
+        }
+    }
+    Ok(child)
 }
 
 fn detect_clipboard(x_selection: &str) -> Result<(Vec<String>, Vec<String>, String)> {
@@ -130,32 +155,67 @@ fn which(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn get_clipboard_base64(paste_cmd: &[String]) -> Option<String> {
-    let paste_output = Command::new(&paste_cmd[0])
-        .args(&paste_cmd[1..])
-        .output()
-        .ok()?;
-
-    let base64_output = Command::new("base64")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .ok()
-        .and_then(|mut child| {
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(&paste_output.stdout);
-            }
-            child.wait_with_output().ok()
-        })?;
-
-    Some(
-        String::from_utf8_lossy(&base64_output.stdout)
-            .trim()
-            .to_string(),
+/// Current clipboard content, or nothing if it cannot be read.
+fn get_clipboard(paste_cmd: &[String]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(
+        Command::new(&paste_cmd[0])
+            .args(&paste_cmd[1..])
+            .output()
+            .map(|output| output.stdout)
+            .unwrap_or_default(),
     )
 }
 
-fn shell_escape(s: &str) -> String {
-    s.replace('\'', "'\\''")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run the timer against a file standing in for the clipboard. `replaced`
+    /// is content the user copies before the timeout.
+    fn run_timer(data: &[u8], before: &[u8], replaced: Option<&[u8]>) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let clipboard = dir.path().join("clipboard");
+        std::fs::write(&clipboard, replaced.unwrap_or(data)).unwrap();
+        let path = clipboard.display();
+        let mut timer = start_clear_timer(
+            &format!("tee {path}"),
+            &format!("cat {path}"),
+            1,
+            data,
+            before,
+        )
+        .unwrap();
+        assert!(timer.wait().unwrap().success());
+        std::fs::read(&clipboard).unwrap()
+    }
+
+    #[test]
+    fn restores_previous_clipboard() {
+        // Longer than one wrapped base64 line, with shell metacharacters.
+        let password = format!("it's $(a) \"test\" `x` \\ {}", "p".repeat(100));
+        // Larger than the kernel's limit for a single argument.
+        let before: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
+        assert_eq!(run_timer(password.as_bytes(), &before, None), before);
+        assert_eq!(run_timer(password.as_bytes(), b"", None), b"");
+    }
+
+    #[test]
+    fn keeps_content_copied_before_the_timeout() {
+        assert_eq!(run_timer(b"password", b"old", Some(b"new\n")), b"new\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn secrets_are_not_in_process_arguments() {
+        let mut timer =
+            start_clear_timer("cat", "true", 1, b"s3cret-password", b"previous-clip").unwrap();
+        let cmdline = std::fs::read(format!("/proc/{}/cmdline", timer.id())).unwrap();
+        timer.wait().unwrap();
+        let cmdline = String::from_utf8_lossy(&cmdline);
+        assert!(cmdline.contains("sleep 1"), "{cmdline}");
+        for secret in ["s3cret-password", "previous-clip"] {
+            assert!(!cmdline.contains(secret));
+            assert!(!cmdline.contains(&BASE64_STANDARD.encode(secret)));
+        }
+    }
 }
