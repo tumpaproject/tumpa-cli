@@ -125,14 +125,17 @@ fn rollback_outcome(
 /// Signal the old timer and wait until its clipboard restoration is complete.
 fn stop_previous_timer(timer_argv0: &str) -> Result<()> {
     let pattern = format!("^{}( |$)", escape_process_pattern(timer_argv0));
-    let status = Command::new("pkill").args(["-f", &pattern]).status()?;
+    let uid = unsafe { libc::geteuid() }.to_string();
+    let status = Command::new("pkill")
+        .args(["-u", &uid, "-f", &pattern])
+        .status()?;
     anyhow::ensure!(
         status.success() || status.code() == Some(1),
         "Could not stop the previous clipboard timer"
     );
     loop {
         let status = Command::new("pgrep")
-            .args(["-f", &pattern])
+            .args(["-u", &uid, "-f", &pattern])
             .stdout(Stdio::null())
             .status()?;
         match status.code() {
