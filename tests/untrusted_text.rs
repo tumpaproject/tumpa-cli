@@ -182,15 +182,46 @@ fn a_bad_inner_signature_fails_decryption_with_verify() {
             .output()
             .unwrap()
     };
-    for (key, status, code) in [("signer.asc", "GOODSIG", 0), ("revoked.key", "BADSIG", 2)] {
-        assert!(run(dir, TCLI, &["import", "reader.key", key])
-            .status
-            .success());
+    assert!(run(dir, TCLI, &["import", "reader.key"]).status.success());
+    for (key, status, code) in [
+        (None, "NO_PUBKEY", 2),
+        (Some("signer.asc"), "GOODSIG", 0),
+        (Some("revoked.key"), "BADSIG", 2),
+    ] {
+        if let Some(key) = key {
+            assert!(run(dir, TCLI, &["import", key]).status.success());
+        }
         let output = decrypt();
         let text = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(code), "{text}");
         assert!(text.contains(status) && text.contains("DECRYPTION_OKAY"));
         assert!(!text.contains("DECRYPTION_FAILED"), "{text}");
         assert_eq!(output.stdout, b"text");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn password_tree_escapes_file_name_controls_before_splitting_lines() {
+    let dir = tempdir().unwrap();
+    let store = dir.path().join("store");
+    fs::create_dir(&store).unwrap();
+    fs::write(store.join("entry\nFORGED.gpg"), b"").unwrap();
+    fs::write(store.join("before\x1b[31mred.gpg"), b"").unwrap();
+
+    for args in [&["ls"][..], &["find", "entry"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_tpass"))
+            .env("PASSWORD_STORE_DIR", &store)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("entry\\012FORGED"), "{text:?}");
+        assert!(
+            !text.lines().any(|line| line.starts_with("FORGED")),
+            "{text:?}"
+        );
+        assert!(!text.contains("\x1b[31mred"), "{text:?}");
     }
 }

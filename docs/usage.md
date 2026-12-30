@@ -1108,8 +1108,9 @@ when present. To check a single inner signature
 from GnuPG, use `--decrypt --verify-decrypt` and inspect `GOODSIG`,
 `BADSIG` or `NO_PUBKEY` on stderr or the requested `--status-fd`.
 `DECRYPTION_OKAY` alone only confirms successful decryption.
-A bad signature makes the command exit with a nonzero status, but the
-plaintext is still written. Without `--verify-decrypt`, signatures are
+A bad signature or unavailable signer key makes the command exit with a
+nonzero status, but the plaintext is still written. An unsigned message
+still decrypts successfully. Without `--verify-decrypt`, signatures are
 not checked or mentioned.
 Decryption buffers the message in memory; the OpenPGP library limits
 integrity-checked SEIPDv1 ciphertext to 1 GiB.

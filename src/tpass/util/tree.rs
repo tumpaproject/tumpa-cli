@@ -8,7 +8,10 @@ use libtumpa::verify::sanitize_uid_for_status;
 /// Matches pass's tree output format.
 pub fn show_tree(dir: &Path, header: &str) -> Result<()> {
     let output = Command::new("tree")
-        .args(["-N", "-C", "--noreport"])
+        // Let tree escape control characters in file names before its
+        // line-oriented output is split below. -N would print embedded
+        // newlines and ANSI escapes as though they came from tree itself.
+        .args(["-C", "--noreport"])
         .arg(dir)
         .output()
         .context("Failed to run 'tree'. Is the 'tree' command installed?")?;
@@ -41,7 +44,6 @@ pub fn show_tree_find(dir: &Path, patterns: &[String]) -> Result<()> {
 
     let output = Command::new("tree")
         .args([
-            "-N",
             "-C",
             "--noreport",
             "-P",
@@ -68,8 +70,8 @@ pub fn show_tree_find(dir: &Path, patterns: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Remove control characters, which `tree -N` copies from file names, but
-/// keep color sequences (`ESC [ digits and semicolons m`).
+/// Remove unexpected control characters while keeping tree's color sequences
+/// (`ESC [ digits and semicolons m`). Tree escapes file-name controls first.
 fn keep_colors_only(line: &str) -> String {
     let mut result = String::with_capacity(line.len());
     let mut rest = line;
@@ -149,7 +151,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_names_cannot_send_terminal_escapes() {
+    fn unexpected_terminal_sequences_are_removed() {
         assert_eq!(
             keep_colors_only("── \x1b[01;34mdé\x1b[0m x\x1b]0;pwn\x07\x1b[2Jy\x1b"),
             "── \x1b[01;34mdé\x1b[0m x]0;pwn[2Jy"
