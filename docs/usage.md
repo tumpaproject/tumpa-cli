@@ -880,13 +880,16 @@ Clipboard support works on:
 
 After `PASSWORD_STORE_CLIP_TIME` seconds (default: 45), `tpass` restores
 the previous clipboard content, but only if the clipboard still contains
-the copied password. Anything you copied in the meantime is kept. The
+the copied password. If that content was already the same password, the
+clipboard is cleared instead. Anything you copied in the meantime is kept. The
 password is passed to the background process over a pipe, so it does not
 appear in process listings.
 
-If the background process cannot start, `tpass` reports an error and tries
-to remove the password from the clipboard immediately. If the error says
-that the password may still be on the clipboard, clear it manually.
+`tpass` prepares the background process before copying the password. If it
+cannot start the countdown after copying, `tpass` reports an error and tries
+to remove the password from the active clipboard immediately. If the error
+says that the password may still be on the clipboard, clear it manually.
+If clipboard history is enabled, clear that history after a copy or timer error too.
 
 ### Extensions
 
