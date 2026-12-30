@@ -13,6 +13,7 @@ pub mod pinentry;
 pub mod sign_cmd;
 pub mod ssh;
 pub mod store;
+pub mod text;
 #[cfg(feature = "experimental")]
 pub mod upload_card;
 pub mod verify_cmd;

@@ -2,6 +2,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use anyhow::Result;
+use libtumpa::verify::sanitize_uid_for_status;
 
 use crate::util::{config, crypto};
 
@@ -67,12 +68,12 @@ fn walk_and_grep(
                         *found_any = true;
 
                         // Format path like pass does: blue dir + bold filename
-                        let rel = path
-                            .strip_prefix(prefix)
-                            .unwrap_or(&path)
-                            .to_string_lossy()
-                            .trim_end_matches(".gpg")
-                            .to_string();
+                        let rel = sanitize_uid_for_status(
+                            path.strip_prefix(prefix)
+                                .unwrap_or(&path)
+                                .to_string_lossy()
+                                .trim_end_matches(".gpg"),
+                        );
 
                         let (dir_part, file_part) = if let Some(pos) = rel.rfind('/') {
                             (&rel[..pos + 1], &rel[pos + 1..])

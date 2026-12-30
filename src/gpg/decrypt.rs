@@ -137,12 +137,17 @@ pub fn decrypt_with_options(
         }
     };
 
+    let mut unverified_signature = false;
     let result = decrypted.and_then(|result| {
         // Keep existing public-key overwrite behavior.
         write_plaintext(output, &result.plaintext, !symmetric || options.overwrite)?;
         writeln!(status_out, "[GNUPG:] DECRYPTION_OKAY")?;
         if verify {
             emit_signature_status(&mut status_out, &result.outcome)?;
+            unverified_signature = matches!(
+                result.outcome,
+                DecryptVerifyOutcome::Bad { .. } | DecryptVerifyOutcome::UnknownKey { .. }
+            );
         }
         if symmetric {
             writeln!(status_out, "[GNUPG:] GOODMDC")?;
@@ -155,7 +160,15 @@ pub fn decrypt_with_options(
     if symmetric {
         writeln!(status_out, "[GNUPG:] END_DECRYPTION")?;
     }
-    result
+    result?;
+    // Decryption worked, so the plaintext and DECRYPTION_OKAY stay. Fail
+    // when an inner signature is bad or its signer is unavailable, so an
+    // exit-code-only caller cannot mistake it for a verified signature.
+    anyhow::ensure!(
+        !unverified_signature,
+        "Signature on decrypted message could not be verified"
+    );
+    Ok(())
 }
 
 /// GnuPG tag 20 requires an explicit rPGP opt-in. The card backend

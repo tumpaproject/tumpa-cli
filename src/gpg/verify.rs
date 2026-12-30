@@ -8,9 +8,33 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use libtumpa::verify::{sanitize_uid_for_status as sanitize_uid, verify_detached, VerifyOutcome};
+use libtumpa::verify::{
+    parse_detached, sanitize_uid_for_status as sanitize_uid, verify_detached, VerifyOutcome,
+};
 
 use crate::store;
+
+/// The `VALIDSIG` fields between the two fingerprints: date, creation and
+/// expiry timestamps, version, reserved, key and hash algorithms, and class.
+/// Git needs all of them to find the primary key fingerprint.
+fn validsig_details(sig_bytes: &[u8]) -> Result<String> {
+    let detached = parse_detached(sig_bytes)?;
+    let sig = &detached.signature;
+    let config = sig.config().context("Unsupported signature version")?;
+    let created = sig.created().map_or(0, |t| t.as_secs());
+    let expires = sig
+        .signature_expiration_time()
+        .and_then(|d| d.as_secs())
+        .map_or(0, |secs| u64::from(created) + u64::from(secs));
+    let date = jiff::Timestamp::from_second(created.into())?.strftime("%Y-%m-%d");
+    Ok(format!(
+        "{date} {created} {expires} {} 0 {} {} {:02x}",
+        u8::from(sig.version()),
+        u8::from(config.pub_alg),
+        u8::from(config.hash_alg),
+        u8::from(config.typ())
+    ))
+}
 
 /// Verify a detached signature.
 ///
@@ -92,8 +116,10 @@ pub fn verify(
             }
             writeln!(
                 out,
-                "[GNUPG:] VALIDSIG {}",
-                verifier_fingerprint.to_uppercase()
+                "[GNUPG:] VALIDSIG {} {} {}",
+                verifier_fingerprint.to_uppercase(),
+                validsig_details(&sig_bytes)?,
+                key_info.fingerprint.to_uppercase()
             )?;
             // %G? = "G" requires TRUST_FULLY or TRUST_ULTIMATE; without it
             // git's %G? would be "U" (untrusted) and bump-tag rejects that.

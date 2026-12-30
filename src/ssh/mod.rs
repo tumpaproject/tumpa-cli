@@ -27,6 +27,18 @@ use ssh_agent_lib::agent::service_binding::{Binding, Listener};
 use crate::cache::CredentialCache;
 use agent::TumpaBackend;
 
+/// SSH comment for an OpenPGP key: its first user ID, or the fingerprint.
+///
+/// Control characters are removed. A line break in the comment could add
+/// another key to an `authorized_keys` file, so wecanencrypt rejects them.
+pub fn key_comment(key_info: &wecanencrypt::KeyInfo) -> String {
+    key_info
+        .user_ids
+        .first()
+        .map(|u| libtumpa::verify::sanitize_uid_for_status(&u.value))
+        .unwrap_or_else(|| key_info.fingerprint.clone())
+}
+
 /// Runs the SSH agent with PIV disabled.
 ///
 /// # Errors

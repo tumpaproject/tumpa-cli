@@ -119,22 +119,11 @@ impl TumpaBackend {
                     }
 
                     if let Ok(key_data) = keystore.export_key(&key_info.fingerprint) {
-                        if let Ok(ssh_pubkey) = wecanencrypt::get_ssh_pubkey(
-                            &key_data,
-                            Some(
-                                key_info
-                                    .user_ids
-                                    .first()
-                                    .map(|u| u.value.as_str())
-                                    .unwrap_or(&key_info.fingerprint),
-                            ),
-                        ) {
+                        let comment = super::key_comment(key_info);
+                        if let Ok(ssh_pubkey) =
+                            wecanencrypt::get_ssh_pubkey(&key_data, Some(&comment))
+                        {
                             if let Ok(parsed_pubkey) = parse_ssh_pubkey_line(&ssh_pubkey) {
-                                let comment = key_info
-                                    .user_ids
-                                    .first()
-                                    .map(|u| u.value.clone())
-                                    .unwrap_or_else(|| key_info.fingerprint.clone());
                                 identities.push(Identity {
                                     credential: parsed_pubkey.into(),
                                     comment,
@@ -227,20 +216,16 @@ impl TumpaBackend {
                         continue;
                     }
                     if let Ok(key_data) = keystore.export_key(&key_info.fingerprint) {
-                        let comment = key_info
-                            .user_ids
-                            .first()
-                            .map(|u| u.value.as_str())
-                            .unwrap_or(&key_info.fingerprint);
+                        let comment = super::key_comment(key_info);
                         if let Ok(ssh_pubkey_line) =
-                            wecanencrypt::get_ssh_pubkey(&key_data, Some(comment))
+                            wecanencrypt::get_ssh_pubkey(&key_data, Some(&comment))
                         {
                             if let Ok(parsed_pubkey) = parse_ssh_pubkey_line(&ssh_pubkey_line) {
                                 if &parsed_pubkey == pubkey {
                                     return self.sign_with_software_key(
                                         &key_data,
                                         &key_info.fingerprint,
-                                        comment,
+                                        &comment,
                                         &request,
                                     );
                                 }

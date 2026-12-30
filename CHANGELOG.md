@@ -8,7 +8,7 @@ commit history.
 
 ### Changed
 
-- Updated `libtumpa` to 0.5.2 and `wecanencrypt` to 0.20.0. Opening an
+- Updated `libtumpa` to 0.5.3 and `wecanencrypt` to 0.20.1. Opening an
   existing keystore automatically upgrades it to schema v10, rebuilds
   the subkey index and refreshes cached user IDs, expiry dates and
   revocation status.
@@ -16,9 +16,37 @@ commit history.
   agent continues to accept signing requests only for plain public keys.
 - Updated `base64`, `flate2`, `rpassword`, `tokio`, `windows-sys` and
   transitive dependencies.
+- `tcli verify --key-file` without `--signature` accepts only a
+  cleartext-signed message with no text around it, as verification
+  against the keystore already did.
+- `tclig --decrypt --verify-decrypt` exits with a nonzero status when the
+  signature is bad. It still writes the plaintext.
+
+### Fixed
+
+- `VALIDSIG` status lines contain all fields, so git reports the correct
+  `%GF` and `%GP` fingerprints.
+- Copying a second password with `tpass --clip` before the timeout no
+  longer puts the first one back on the clipboard.
+- `tpass init` commits the signature of `.gpg-id` to git.
 
 ### Security
 
+- Signature verification reports the fingerprint of the key that made the
+  signature. Previously a signer could claim the fingerprint of a key that
+  was not in the keystore, which also bypassed
+  `PASSWORD_STORE_SIGNING_KEY` in `tpass`.
+- `tcli verify` rejects expired and future-dated cleartext signatures, and
+  those from subkeys that may not sign, as it did for detached signatures.
+- `tcli ssh-export` removes control characters from the key comment. A line
+  break in a user ID could add another key to an `authorized_keys` file.
+- User IDs, recipients, card data and file names can no longer add lines or
+  terminal escape codes to the output of `tcli`, `tclig` and `tpass`, or
+  forge `[GNUPG:]` status lines in error messages.
+- `tpass mv` and `tpass cp` re-encrypt a single entry when the destination
+  has different recipients.
+- `tpass edit` removes the decrypted temporary file when the editor cannot
+  start or encryption fails.
 - The keystore now indexes only subkeys with verified bindings. Signing
   subkeys also need a valid back-signature.
 - Software and smartcard decryption now limit decompressed messages to

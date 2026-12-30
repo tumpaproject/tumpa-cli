@@ -881,7 +881,9 @@ Clipboard support works on:
 After `PASSWORD_STORE_CLIP_TIME` seconds (default: 45), `tpass` restores
 the previous clipboard content, but only if the clipboard still contains
 the copied password. If that content was already the same password, the
-clipboard is cleared instead. Anything you copied in the meantime is kept. The
+clipboard is cleared instead. Anything you copied in the meantime is kept.
+Copying another password first ends the previous countdown, so the
+content from before the first copy is restored in the end. The
 password is passed to the background process over a pipe, so it does not
 appear in process listings.
 
@@ -1106,6 +1108,10 @@ when present. To check a single inner signature
 from GnuPG, use `--decrypt --verify-decrypt` and inspect `GOODSIG`,
 `BADSIG` or `NO_PUBKEY` on stderr or the requested `--status-fd`.
 `DECRYPTION_OKAY` alone only confirms successful decryption.
+A bad signature or unavailable signer key makes the command exit with a
+nonzero status, but the plaintext is still written. An unsigned message
+still decrypts successfully. Without `--verify-decrypt`, signatures are
+not checked or mentioned.
 Decryption buffers the message in memory; the OpenPGP library limits
 integrity-checked SEIPDv1 ciphertext to 1 GiB.
 
@@ -1267,6 +1273,10 @@ tcli verify notice.txt.asc --key-file alice.pub
 binary). To use a key already in the keystore, omit `--key-file`;
 `tcli` will look the signer up by issuer fingerprint / key ID
 embedded in the signature.
+
+Without `--signature`, the input must be a single cleartext-signed
+message with no text before or after it. This applies with and without
+`--key-file`.
 
 Verify reads the data from stdin too:
 
