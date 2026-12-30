@@ -180,6 +180,7 @@ fn timer_command(copy_cmd: &str, paste_cmd: &str, clip_time: u64, timer_argv0: &
         printf '%s\n' {TIMER_STARTED}
         exec >/dev/null
         wait "$sleep_pid" || true
+        trap '' TERM
         sleep_pid=
         set -o pipefail
         if now="$({paste_cmd} 2>/dev/null | base64 | tr -d '\n')" && [ "$now" = "$expected" ]; then
