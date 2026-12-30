@@ -878,10 +878,15 @@ Clipboard support works on:
 - **X11** — uses `xclip`
 - **macOS** — uses `pbcopy` / `pbpaste`
 
-The clipboard is automatically cleared after `PASSWORD_STORE_CLIP_TIME`
-seconds (default: 45). The previous clipboard content is restored. The
+After `PASSWORD_STORE_CLIP_TIME` seconds (default: 45), `tpass` restores
+the previous clipboard content, but only if the clipboard still contains
+the copied password. Anything you copied in the meantime is kept. The
 password is passed to the background process over a pipe, so it does not
 appear in process listings.
+
+If the background process cannot start, `tpass` reports an error and tries
+to remove the password from the clipboard immediately. If the error says
+that the password may still be on the clipboard, clear it manually.
 
 ### Extensions
 

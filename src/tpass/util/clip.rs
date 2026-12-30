@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result};
@@ -6,6 +6,16 @@ use base64::prelude::{Engine as _, BASE64_STANDARD};
 use zeroize::Zeroizing;
 
 use super::config;
+
+/// Printed by the timer script once it has read both values.
+const TIMER_READY: &str = "tpass-clip-timer-ready";
+
+/// Clears KDE's clipboard history. Tests must not touch the real one.
+const CLEAR_HISTORY: &str = if cfg!(test) {
+    "true"
+} else {
+    "qdbus org.kde.klipper /klipper org.kde.klipper.klipper.clearClipboardHistory"
+};
 
 /// Copy data to clipboard and clear after PASSWORD_STORE_CLIP_TIME seconds.
 /// Matches pass's clip() function behavior.
@@ -23,32 +33,22 @@ pub fn clip(data: &str, display_name: &str) -> Result<()> {
         .status();
 
     // Snapshot current clipboard content so it can be restored later
-    let before = get_clipboard(&paste_cmd);
+    let before = get_clipboard(&paste_cmd).unwrap_or_default();
 
-    // Copy data to clipboard
-    let mut child = Command::new(&copy_cmd[0])
-        .args(&copy_cmd[1..])
-        .stdin(Stdio::piped())
-        .spawn()
-        .context("Could not copy data to the clipboard")?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(data.as_bytes())?;
-    }
-    let status = child.wait()?;
-    if !status.success() {
-        anyhow::bail!("Error: Could not copy data to the clipboard");
-    }
+    copy_to_clipboard(&copy_cmd, data.as_bytes())?;
 
     // The timer keeps running after tpass exits.
-    start_clear_timer(
-        &copy_cmd.join(" "),
-        &paste_cmd.join(" "),
-        clip_time,
-        data.as_bytes(),
-        &before,
-    )
-    .context("Copied to the clipboard, but could not start the timer that clears it")?;
+    let timer = timer_command(&copy_cmd.join(" "), &paste_cmd.join(" "), clip_time);
+    if let Err(error) = start_timer(timer, data.as_bytes(), &before) {
+        // Nothing would clear the password later, so take it back now.
+        let outcome = match undo_copy(&copy_cmd, &paste_cmd, data.as_bytes(), &before) {
+            Ok(()) => "The password was removed from the clipboard",
+            Err(_) => "The password may still be on the clipboard, clear it manually",
+        };
+        return Err(error.context(format!(
+            "Error: Could not start the timer that clears the clipboard. {outcome}"
+        )));
+    }
 
     println!(
         "Copied {} to clipboard. Will clear in {} seconds.",
@@ -58,40 +58,74 @@ pub fn clip(data: &str, display_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Start the background process that restores the clipboard after the timeout.
+fn copy_to_clipboard(copy_cmd: &[String], data: &[u8]) -> Result<()> {
+    let mut child = Command::new(&copy_cmd[0])
+        .args(&copy_cmd[1..])
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("Could not copy data to the clipboard")?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(data)?;
+    }
+    if !child.wait()?.success() {
+        anyhow::bail!("Error: Could not copy data to the clipboard");
+    }
+    Ok(())
+}
+
+/// Restore the previous content, unless something else was copied since.
+fn undo_copy(copy_cmd: &[String], paste_cmd: &[String], data: &[u8], before: &[u8]) -> Result<()> {
+    if get_clipboard(paste_cmd)?.as_slice() == data {
+        copy_to_clipboard(copy_cmd, before)?;
+    }
+    Ok(())
+}
+
+/// Background process that restores the clipboard after the timeout.
 ///
 /// Other local users can read process arguments, so the password and the
 /// previous clipboard content go through stdin and never into the script:
 /// the base64 password is on the first line, the base64 previous content
 /// follows. Inside the script only shell builtins receive them as arguments.
-fn start_clear_timer(
-    copy_cmd: &str,
-    paste_cmd: &str,
-    clip_time: u64,
-    data: &[u8],
-    before: &[u8],
-) -> Result<Child> {
+fn timer_command(copy_cmd: &str, paste_cmd: &str, clip_time: u64) -> Command {
     let script = format!(
         r#"
         IFS= read -r expected
-        before="$(cat)"
+        before="$(cat)" || exit 1
+        [ -n "$expected" ] || exit 1
+        printf '\n%s\n' {TIMER_READY}
+        exec >/dev/null
         sleep {clip_time}
         now="$({paste_cmd} 2>/dev/null | base64 | tr -d '\n')"
         if [ "$now" != "$expected" ]; then
             before="$now"
         fi
         printf '%s\n' "$before" | base64 -d | {copy_cmd}
-        qdbus org.kde.klipper /klipper org.kde.klipper.klipper.clearClipboardHistory 2>/dev/null || true
+        {CLEAR_HISTORY} 2>/dev/null || true
         "#
     );
+    let mut command = Command::new("bash");
+    command.args(["-c", &script]);
+    command
+}
 
-    let mut child = Command::new("bash")
-        .args(["-c", &script])
+/// Start the timer and wait until it confirms that it has both values.
+fn start_timer(mut command: Command, data: &[u8], before: &[u8]) -> Result<Child> {
+    let mut child = command
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    if let Err(error) = hand_over(&mut child, data, before) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(child)
+}
 
+fn hand_over(child: &mut Child, data: &[u8], before: &[u8]) -> Result<()> {
     let expected = Zeroizing::new(BASE64_STANDARD.encode(data));
     let before = Zeroizing::new(BASE64_STANDARD.encode(before));
     // Dropping stdin at the end of this block lets the script continue.
@@ -100,7 +134,17 @@ fn start_clear_timer(
             stdin.write_all(part)?;
         }
     }
-    Ok(child)
+
+    // A successful write only means that the pipe buffered the data. Skip
+    // anything a shell startup file prints before the confirmation.
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).split(b'\n') {
+            if line? == TIMER_READY.as_bytes() {
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("the timer process exited early")
 }
 
 fn detect_clipboard(x_selection: &str) -> Result<(Vec<String>, Vec<String>, String)> {
@@ -155,15 +199,17 @@ fn which(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Current clipboard content, or nothing if it cannot be read.
-fn get_clipboard(paste_cmd: &[String]) -> Zeroizing<Vec<u8>> {
-    Zeroizing::new(
-        Command::new(&paste_cmd[0])
-            .args(&paste_cmd[1..])
-            .output()
-            .map(|output| output.stdout)
-            .unwrap_or_default(),
-    )
+/// Read the current clipboard content.
+fn get_clipboard(paste_cmd: &[String]) -> Result<Zeroizing<Vec<u8>>> {
+    let output = Command::new(&paste_cmd[0])
+        .args(&paste_cmd[1..])
+        .stderr(Stdio::null())
+        .output()?;
+    let content = Zeroizing::new(output.stdout);
+    if !output.status.success() {
+        anyhow::bail!("Could not read the clipboard");
+    }
+    Ok(content)
 }
 
 #[cfg(test)]
@@ -177,14 +223,8 @@ mod tests {
         let clipboard = dir.path().join("clipboard");
         std::fs::write(&clipboard, replaced.unwrap_or(data)).unwrap();
         let path = clipboard.display();
-        let mut timer = start_clear_timer(
-            &format!("tee {path}"),
-            &format!("cat {path}"),
-            1,
-            data,
-            before,
-        )
-        .unwrap();
+        let command = timer_command(&format!("tee {path}"), &format!("cat {path}"), 1);
+        let mut timer = start_timer(command, data, before).unwrap();
         assert!(timer.wait().unwrap().success());
         std::fs::read(&clipboard).unwrap()
     }
@@ -207,8 +247,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn secrets_are_not_in_process_arguments() {
-        let mut timer =
-            start_clear_timer("cat", "true", 1, b"s3cret-password", b"previous-clip").unwrap();
+        let mut timer = start_timer(
+            timer_command("cat", "true", 1),
+            b"s3cret-password",
+            b"previous-clip",
+        )
+        .unwrap();
         let cmdline = std::fs::read(format!("/proc/{}/cmdline", timer.id())).unwrap();
         timer.wait().unwrap();
         let cmdline = String::from_utf8_lossy(&cmdline);
@@ -217,5 +261,49 @@ mod tests {
             assert!(!cmdline.contains(secret));
             assert!(!cmdline.contains(&BASE64_STANDARD.encode(secret)));
         }
+    }
+
+    #[test]
+    fn timer_that_exits_early_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("hook");
+        // The last hook reads the values itself, so every write succeeds.
+        for body in ["exit 0", "cat >/dev/null; exit 0", "cat >/dev/null"] {
+            std::fs::write(&hook, body).unwrap();
+            let mut command = timer_command("cat", "true", 1);
+            command.env("BASH_ENV", &hook);
+            assert!(start_timer(command, b"password", b"old").is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn startup_output_does_not_hide_the_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("hook");
+        std::fs::write(&hook, "printf 'welcome\\377'").unwrap();
+        let mut command = timer_command("cat", "true", 0);
+        command.env("BASH_ENV", &hook);
+        let mut timer = start_timer(command, b"password", b"old").unwrap();
+        assert!(timer.wait().unwrap().success());
+    }
+
+    #[test]
+    fn undo_restores_only_while_the_password_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let clipboard = dir.path().join("clipboard");
+        let path = clipboard.display().to_string();
+        let copy = ["cp", "/dev/stdin", &path].map(String::from);
+        let paste = ["cat", &path].map(String::from);
+
+        std::fs::write(&clipboard, "password").unwrap();
+        undo_copy(&copy, &paste, b"password", b"old").unwrap();
+        assert_eq!(std::fs::read(&clipboard).unwrap(), b"old");
+
+        std::fs::write(&clipboard, "new").unwrap();
+        undo_copy(&copy, &paste, b"password", b"old").unwrap();
+        assert_eq!(std::fs::read(&clipboard).unwrap(), b"new");
+
+        std::fs::remove_file(&clipboard).unwrap();
+        assert!(undo_copy(&copy, &paste, b"password", b"old").is_err());
     }
 }
