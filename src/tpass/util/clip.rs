@@ -26,6 +26,7 @@ pub fn clip(data: &str, display_name: &str) -> Result<()> {
     let x_selection = config::x_selection();
 
     let (copy_cmd, paste_cmd, display) = detect_clipboard(&x_selection)?;
+    check_timer_commands(&paste_cmd)?;
 
     let sleep_argv0 = format!("password store sleep on display {}", display);
 
@@ -73,10 +74,15 @@ fn copy_to_clipboard(copy_cmd: &[String], data: &[u8]) -> Result<()> {
         .spawn()
         .context("Could not copy data to the clipboard")?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(data)?;
-    }
-    if !child.wait()?.success() {
+    let write_result = if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(data)
+    } else {
+        Err(std::io::Error::other("clipboard helper stdin unavailable"))
+    };
+    // The helper may still update the clipboard after closing its input.
+    let status = child.wait();
+    write_result?;
+    if !status?.success() {
         anyhow::bail!("Error: Could not copy data to the clipboard");
     }
     Ok(())
@@ -120,6 +126,8 @@ fn rollback_outcome(
 fn timer_command(copy_cmd: &str, paste_cmd: &str, clip_time: u64) -> Command {
     let script = format!(
         r#"
+        set +a
+        unset expected before now start
         IFS= read -r expected || exit 1
         IFS= read -r before || exit 1
         [ -n "$expected" ] || exit 1
@@ -242,6 +250,15 @@ fn detect_clipboard(x_selection: &str) -> Result<(Vec<String>, Vec<String>, Stri
     anyhow::bail!("Error: No X11 or Wayland display and clipper detected")
 }
 
+fn check_timer_commands(paste_cmd: &[String]) -> Result<()> {
+    for cmd in [&paste_cmd[0][..], "base64", "tr", "sleep"] {
+        if !which(cmd) {
+            anyhow::bail!("Clipboard timer requires the {cmd} command");
+        }
+    }
+    Ok(())
+}
+
 fn which(cmd: &str) -> bool {
     Command::new("which")
         .arg(cmd)
@@ -361,6 +378,33 @@ mod tests {
         assert!(command
             .get_envs()
             .any(|(name, value)| name == "BASH_ENV" && value.is_none()));
+    }
+
+    #[test]
+    fn timer_does_not_export_clipboard_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let environment = dir.path().join("environment");
+        let paste = format!("env > {}; printf password", environment.display());
+        let mut command = timer_command("true", &paste, 0);
+        command.env("expected", "inherited");
+        command.env("before", "inherited");
+        let mut timer = start_timer(command, b"password", b"old").unwrap();
+        start_countdown(&mut timer).unwrap();
+        assert!(timer.wait().unwrap().success());
+        let environment = std::fs::read_to_string(environment).unwrap();
+        assert!(!environment
+            .lines()
+            .any(|line| line.starts_with("expected=") || line.starts_with("before=")));
+    }
+
+    #[test]
+    fn copy_waits_for_helper_after_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("finished");
+        let script = format!("exec 0<&-; sleep 0.1; printf done > {}", marker.display());
+        let copy = ["bash", "-c", &script].map(String::from);
+        assert!(copy_to_clipboard(&copy, &vec![b'x'; 1_000_000]).is_err());
+        assert_eq!(std::fs::read(marker).unwrap(), b"done");
     }
 
     #[test]
