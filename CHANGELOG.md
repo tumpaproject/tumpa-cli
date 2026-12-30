@@ -4,7 +4,7 @@ All notable changes to tumpa-cli are documented in this file.
 Older releases (before 0.6.1) are documented by their git tags and
 commit history.
 
-## [0.6.8] - 2026-12-29
+## [0.6.8] - 2026-12-31
 
 ### Changed
 
@@ -26,6 +26,9 @@ commit history.
   keeping PIN and connection errors distinct.
 - Web Key Directory lookups now require direct HTTPS and a valid,
   self-certified user ID matching the requested email address.
+- `tpass --clip` no longer puts the password and the previous clipboard
+  content in the arguments of its background process, where other local
+  users could read them until the clipboard was cleared.
 
 ## [0.6.7] - 2026-12-23
 
