@@ -30,16 +30,26 @@ pub fn clip(data: &str, display_name: &str) -> Result<()> {
 
     let sleep_argv0 = format!("password store sleep on display {}", display);
 
-    // Kill any previous clip timer
-    let _ = Command::new("pkill")
-        .args(["-f", &format!("^{}", sleep_argv0)])
+    // End the wait of any previous timer. It then restores the content from
+    // before its own copy, so that the snapshot below does not save that
+    // password as the previous content.
+    let ended = Command::new("pkill")
+        .args(["-f", &format!("^{sleep_argv0}")])
         .status();
+    if ended.is_ok_and(|status| status.success()) {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 
     // Snapshot current clipboard content so it can be restored later
     let before = get_clipboard(&paste_cmd).unwrap_or_default();
 
     // Prepare the timer before putting the password on the clipboard.
-    let timer = timer_command(&copy_cmd.join(" "), &paste_cmd.join(" "), clip_time);
+    let timer = timer_command(
+        &copy_cmd.join(" "),
+        &paste_cmd.join(" "),
+        clip_time,
+        &sleep_argv0,
+    );
     let mut timer = start_timer(timer, data.as_bytes(), &before)
         .context("Could not prepare the timer that clears the clipboard")?;
     if let Err(error) = copy_to_clipboard(&copy_cmd, data.as_bytes()) {
@@ -123,7 +133,10 @@ fn rollback_outcome(
 /// previous clipboard content go through stdin and never into the script:
 /// the base64 password is on the first line, the base64 previous content
 /// follows. Inside the script only shell builtins receive them as arguments.
-fn timer_command(copy_cmd: &str, paste_cmd: &str, clip_time: u64) -> Command {
+///
+/// The wait runs in its own process named `sleep_argv0`. Ending that process
+/// restores the clipboard early.
+fn timer_command(copy_cmd: &str, paste_cmd: &str, clip_time: u64, sleep_argv0: &str) -> Command {
     let script = format!(
         r#"
         set +a
@@ -136,7 +149,7 @@ fn timer_command(copy_cmd: &str, paste_cmd: &str, clip_time: u64) -> Command {
         [ "$start" = {TIMER_START} ] || exit 0
         printf '%s\n' {TIMER_STARTED}
         exec >/dev/null
-        sleep {clip_time}
+        (exec -a "$1" bash -c 'trap "kill \$!" TERM; sleep {clip_time} & wait') </dev/null
         set -o pipefail
         if now="$({paste_cmd} 2>/dev/null | base64 | tr -d '\n')" && [ "$now" = "$expected" ]; then
             if [ "$before" = "$expected" ]; then
@@ -148,7 +161,7 @@ fn timer_command(copy_cmd: &str, paste_cmd: &str, clip_time: u64) -> Command {
         "#
     );
     let mut command = Command::new("bash");
-    command.args(["-c", &script]);
+    command.args(["-c", &script, "tpass-clip-timer", sleep_argv0]);
     command.env_remove("BASH_ENV");
     command
 }
@@ -293,7 +306,12 @@ mod tests {
         let clipboard = dir.path().join("clipboard");
         std::fs::write(&clipboard, replaced.unwrap_or(data)).unwrap();
         let path = clipboard.display();
-        let command = timer_command(&format!("tee {path}"), &format!("cat {path}"), 1);
+        let command = timer_command(
+            &format!("tee {path}"),
+            &format!("cat {path}"),
+            1,
+            "test sleep",
+        );
         let mut timer = start_timer(command, data, before).unwrap();
         start_countdown(&mut timer).unwrap();
         assert!(timer.wait().unwrap().success());
@@ -308,6 +326,30 @@ mod tests {
         let before: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
         assert_eq!(run_timer(password.as_bytes(), &before, None), before);
         assert_eq!(run_timer(password.as_bytes(), b"", None), b"");
+    }
+
+    #[test]
+    fn ending_the_wait_restores_the_clipboard_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let clipboard = dir.path().join("clipboard");
+        std::fs::write(&clipboard, b"password").unwrap();
+        let path = clipboard.display().to_string();
+        // The unique path keeps pkill away from any other process.
+        let name = format!("password store sleep on display {path}");
+        let command = timer_command(&format!("tee {path}"), &format!("cat {path}"), 30, &name);
+        let mut timer = start_timer(command, b"password", b"old").unwrap();
+        let started = std::time::Instant::now();
+        start_countdown(&mut timer).unwrap();
+        // Allow bash to start the named process and install its trap.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let ended = Command::new("pkill")
+            .args(["-f", &format!("^{name}")])
+            .status()
+            .unwrap();
+        assert!(ended.success());
+        assert!(timer.wait().unwrap().success());
+        assert!(started.elapsed().as_secs() < 20);
+        assert_eq!(std::fs::read(&clipboard).unwrap(), b"old");
     }
 
     #[test]
@@ -326,7 +368,7 @@ mod tests {
         let clipboard = dir.path().join("clipboard");
         std::fs::write(&clipboard, b"password").unwrap();
         let path = clipboard.display();
-        let command = timer_command(&format!("tee {path}"), "false", 0);
+        let command = timer_command(&format!("tee {path}"), "false", 0, "test sleep");
         let mut timer = start_timer(command, b"password", b"old").unwrap();
         start_countdown(&mut timer).unwrap();
         assert!(timer.wait().unwrap().success());
@@ -339,7 +381,12 @@ mod tests {
         let clipboard = dir.path().join("clipboard");
         std::fs::write(&clipboard, b"password").unwrap();
         let path = clipboard.display();
-        let command = timer_command(&format!("tee {path}"), &format!("cat {path}"), 0);
+        let command = timer_command(
+            &format!("tee {path}"),
+            &format!("cat {path}"),
+            0,
+            "test sleep",
+        );
         let mut timer = start_timer(command, b"password", b"old").unwrap();
         assert_eq!(std::fs::read(&clipboard).unwrap(), b"password");
         start_countdown(&mut timer).unwrap();
@@ -351,7 +398,7 @@ mod tests {
     #[test]
     fn secrets_are_not_in_process_arguments() {
         let mut timer = start_timer(
-            timer_command("cat", "true", 1),
+            timer_command("cat", "true", 1, "test sleep"),
             b"s3cret-password",
             b"previous-clip",
         )
@@ -374,7 +421,7 @@ mod tests {
 
     #[test]
     fn timer_ignores_bash_env() {
-        let command = timer_command("cat", "true", 0);
+        let command = timer_command("cat", "true", 0, "test sleep");
         assert!(command
             .get_envs()
             .any(|(name, value)| name == "BASH_ENV" && value.is_none()));
@@ -385,7 +432,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let environment = dir.path().join("environment");
         let paste = format!("env > {}; printf password", environment.display());
-        let mut command = timer_command("true", &paste, 0);
+        let mut command = timer_command("true", &paste, 0, "test sleep");
         command.env("expected", "inherited");
         command.env("before", "inherited");
         let mut timer = start_timer(command, b"password", b"old").unwrap();

@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result};
+use libtumpa::verify::sanitize_uid_for_status;
 
 /// Display a tree listing of the password store, stripping .gpg extensions.
 /// Matches pass's tree output format.
@@ -23,7 +24,7 @@ pub fn show_tree(dir: &Path, header: &str) -> Result<()> {
     // while preserving ANSI color codes. Matches pass's sed:
     // sed -E 's/\.gpg(\x1B\[[0-9]+m)?( ->|$)/\1\2/g'
     for line in stdout.lines().skip(1) {
-        println!("{}", strip_gpg_extension(line));
+        println!("{}", strip_gpg_extension(&keep_colors_only(line)));
     }
 
     Ok(())
@@ -61,10 +62,32 @@ pub fn show_tree_find(dir: &Path, patterns: &[String]) -> Result<()> {
 
     // Skip first line, strip .gpg extensions
     for line in stdout.lines().skip(1) {
-        println!("{}", strip_gpg_extension(line));
+        println!("{}", strip_gpg_extension(&keep_colors_only(line)));
     }
 
     Ok(())
+}
+
+/// Remove control characters, which `tree -N` copies from file names, but
+/// keep color sequences (`ESC [ digits and semicolons m`).
+fn keep_colors_only(line: &str) -> String {
+    let mut result = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find('\x1b') {
+        result.push_str(&sanitize_uid_for_status(&rest[..start]));
+        rest = &rest[start..];
+        let color = rest.strip_prefix("\x1b[").and_then(|body| {
+            let end = body.find(|c: char| !c.is_ascii_digit() && c != ';')?;
+            body[end..].starts_with('m').then_some(2 + end + 1)
+        });
+        let length = color.unwrap_or(1);
+        if color.is_some() {
+            result.push_str(&rest[..length]);
+        }
+        rest = &rest[length..];
+    }
+    result.push_str(&sanitize_uid_for_status(rest));
+    result
 }
 
 /// Strip .gpg extension from tree output while preserving ANSI color codes.
@@ -119,4 +142,17 @@ fn strip_gpg_extension(line: &str) -> String {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_names_cannot_send_terminal_escapes() {
+        assert_eq!(
+            keep_colors_only("── \x1b[01;34mdé\x1b[0m x\x1b]0;pwn\x07\x1b[2Jy\x1b"),
+            "── \x1b[01;34mdé\x1b[0m x]0;pwn[2Jy"
+        );
+    }
 }

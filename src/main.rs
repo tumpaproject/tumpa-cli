@@ -9,6 +9,7 @@ use std::io::stdout;
 
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
+use libtumpa::verify::sanitize_uid_for_status;
 use tumpa_cli::{
     cache_cmd, card_link, decrypt_cmd, encrypt_cmd, keystore, pinentry, sign_cmd, ssh, store,
     verify_cmd,
@@ -183,7 +184,10 @@ fn main() {
     };
 
     if let Err(e) = res {
-        eprintln!("Error: {e:#}");
+        eprintln!(
+            "Error: {}",
+            tumpa_cli::text::error_message(&format!("{e:#}"), "  ")
+        );
         std::process::exit(1);
     }
 
@@ -234,12 +238,8 @@ fn ssh_export(
     let keystore = store::open_keystore(keystore_path)?;
     let (cert_data, cert_info) = store::resolve_signer(&keystore, key_id)?;
 
-    let uid = cert_info
-        .user_ids
-        .first()
-        .map(|u| u.value.as_str())
-        .unwrap_or(&cert_info.fingerprint);
-    let ssh_pubkey = wecanencrypt::get_ssh_pubkey(&cert_data, Some(uid))
+    let comment = tumpa_cli::ssh::key_comment(&cert_info);
+    let ssh_pubkey = wecanencrypt::get_ssh_pubkey(&cert_data, Some(&comment))
         .map_err(|e| anyhow::anyhow!("Failed to export SSH public key: {}", e))?;
     std::fs::write(ssh_pubkey_file, &ssh_pubkey)
         .map_err(|e| anyhow::anyhow!("Failed to write {:?}: {}", ssh_pubkey_file, e))?;
@@ -263,8 +263,8 @@ fn list_keys(keystore_path: Option<&std::path::PathBuf>) -> anyhow::Result<()> {
         let uid = key
             .user_ids
             .first()
-            .map(|u| u.value.as_str())
-            .unwrap_or("<no UID>");
+            .map(|u| sanitize_uid_for_status(&u.value))
+            .unwrap_or_else(|| "<no UID>".to_string());
 
         println!("{} {} {}", secret_marker, key.fingerprint, uid);
     }
@@ -303,7 +303,7 @@ fn card_status() -> anyhow::Result<()> {
 
         if let Some(ref url) = info.public_key_url {
             if !url.is_empty() {
-                println!("URL of public key : {}", url);
+                println!("URL of public key : {}", sanitize_uid_for_status(url));
             }
         }
 

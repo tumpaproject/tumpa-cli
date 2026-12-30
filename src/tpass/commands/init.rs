@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
+use libtumpa::verify::sanitize_uid_for_status;
 
 use crate::util::{config, crypto, git};
 
@@ -64,10 +65,7 @@ pub fn reencrypt_path(
     let mut prev_recipients: Option<Vec<String>> = None;
     let mut target_key_ids: Option<Vec<String>> = None;
 
-    for entry in walkdir(path)? {
-        let entry = entry?;
-        let entry_path = entry.path();
-
+    for entry_path in walkdir(path)? {
         // Skip non-.gpg files
         if entry_path.extension().map(|e| e != "gpg").unwrap_or(true) {
             continue;
@@ -111,7 +109,11 @@ pub fn reencrypt_path(
                 .to_string_lossy()
                 .trim_end_matches(".gpg")
                 .to_string();
-            eprintln!("{}: reencrypting to {}", display, sorted_target.join(" "));
+            eprintln!(
+                "{}: reencrypting to {}",
+                sanitize_uid_for_status(&display),
+                sorted_target.join(" ")
+            );
 
             // Decrypt and re-encrypt
             let plaintext = crypto::decrypt_file(&entry_path, keystore_path)?;
@@ -124,17 +126,17 @@ pub fn reencrypt_path(
     Ok(())
 }
 
-fn walkdir(
-    path: &std::path::Path,
-) -> Result<Box<dyn Iterator<Item = Result<std::fs::DirEntry, std::io::Error>>>> {
-    // Simple recursive walk that skips .git and .extensions directories
+/// List the files under a directory, skipping .git and .extensions. A path
+/// to a single file yields that file.
+fn walkdir(path: &std::path::Path) -> Result<Vec<PathBuf>> {
     let mut entries = Vec::new();
     walk_recursive(path, &mut entries)?;
-    Ok(Box::new(entries.into_iter().map(Ok)))
+    Ok(entries)
 }
 
-fn walk_recursive(path: &std::path::Path, entries: &mut Vec<std::fs::DirEntry>) -> Result<()> {
+fn walk_recursive(path: &std::path::Path, entries: &mut Vec<PathBuf>) -> Result<()> {
     if !path.is_dir() {
+        entries.push(path.to_path_buf());
         return Ok(());
     }
 
@@ -151,7 +153,7 @@ fn walk_recursive(path: &std::path::Path, entries: &mut Vec<std::fs::DirEntry>) 
         if entry.file_type()?.is_dir() {
             walk_recursive(&entry.path(), entries)?;
         } else {
-            entries.push(entry);
+            entries.push(entry.path());
         }
     }
 
@@ -240,7 +242,7 @@ pub fn cmd_init(path: Option<&str>, gpg_ids: &[String]) -> Result<()> {
         if let Some(signing_keys) = config::signing_key() {
             crypto::sign_file_detached(&gpg_id_file, &signing_keys, None)?;
             if let Some(ref gd) = git_dir {
-                let sig_file = gpg_id_file.with_extension("gpg-id.sig");
+                let sig_file = gpg_id_file.with_extension("sig");
                 let _ = git::git_add_file(
                     gd,
                     &sig_file,

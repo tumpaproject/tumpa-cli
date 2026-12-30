@@ -27,8 +27,8 @@ pub fn cmd_edit(path: &str) -> Result<()> {
     let git_dir = git::find_git_dir(&passfile, &prefix);
 
     // Create secure temp directory
-    let tmpdir = create_secure_tmpdir()?;
-    let tmp_file = create_secure_tmpfile(&tmpdir, path)?;
+    let tmpdir = SecureTmpDir(create_secure_tmpdir()?);
+    let tmp_file = create_secure_tmpfile(&tmpdir.0, path)?;
 
     // Decrypt existing file to temp if it exists
     let (old_content, action) = if passfile.is_file() {
@@ -49,13 +49,11 @@ pub fn cmd_edit(path: &str) -> Result<()> {
         .context(format!("Failed to launch editor '{}'", editor))?;
 
     if !status.success() {
-        cleanup_tmpdir(&tmpdir);
         anyhow::bail!("Editor exited with non-zero status");
     }
 
     // Check if file exists after editing
     if !tmp_file.exists() {
-        cleanup_tmpdir(&tmpdir);
         anyhow::bail!("New password not saved.");
     }
 
@@ -65,7 +63,6 @@ pub fn cmd_edit(path: &str) -> Result<()> {
     // Check if content changed
     if let Some(ref old) = old_content {
         if old.as_slice() == new_content.as_slice() {
-            cleanup_tmpdir(&tmpdir);
             anyhow::bail!("Password unchanged.");
         }
     }
@@ -73,8 +70,7 @@ pub fn cmd_edit(path: &str) -> Result<()> {
     // Encrypt new content
     crypto::encrypt_to_recipients(&new_content, &recipients, &passfile, None)?;
 
-    // Cleanup temp files
-    cleanup_tmpdir(&tmpdir);
+    drop(tmpdir);
 
     if let Some(ref gd) = git_dir {
         let _ = git::git_add_file(
@@ -85,6 +81,15 @@ pub fn cmd_edit(path: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Removes the decrypted password on every return path, including errors.
+struct SecureTmpDir(PathBuf);
+
+impl Drop for SecureTmpDir {
+    fn drop(&mut self) {
+        cleanup_tmpdir(&self.0);
+    }
 }
 
 /// Create a secure temporary directory, preferring /dev/shm.
@@ -155,4 +160,22 @@ fn cleanup_tmpdir(dir: &std::path::Path) {
         }
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_is_removed_when_an_error_returns_early() {
+        let mut dir = PathBuf::new();
+        let result = (|| -> Result<()> {
+            let tmpdir = SecureTmpDir(create_secure_tmpdir()?);
+            dir = tmpdir.0.clone();
+            std::fs::write(create_secure_tmpfile(&tmpdir.0, "a/b")?, "secret")?;
+            anyhow::bail!("editor failed")
+        })();
+        assert!(result.is_err());
+        assert!(dir.is_absolute() && !dir.exists());
+    }
 }

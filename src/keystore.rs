@@ -311,7 +311,7 @@ fn import_one_key(keystore: &KeyStore, key: PublicOrSecret) -> Result<ImportedKe
         Change::Imported
     };
     Ok(ImportedKey {
-        uid: sanitize_uid_for_status(primary_uid(&info)),
+        uid: primary_uid(&info),
         fingerprint: info.fingerprint,
         key_id: info.key_id,
         change,
@@ -554,8 +554,8 @@ pub fn cmd_delete(key_id: &str, force: bool, keystore_path: Option<&PathBuf>) ->
     let uid = key_info
         .user_ids
         .first()
-        .map(|u| u.value.as_str())
-        .unwrap_or("<no UID>");
+        .map(|u| sanitize_uid_for_status(&u.value))
+        .unwrap_or_else(|| "<no UID>".to_string());
 
     if !force {
         eprint!(
@@ -606,8 +606,8 @@ pub fn cmd_search(query: &str, email: bool, keystore_path: Option<&PathBuf>) -> 
             .filter(|u| !u.revoked)
             .max_by_key(|u| u.is_primary)
             .or_else(|| key.user_ids.first())
-            .map(|u| u.value.as_str())
-            .unwrap_or("<no UID>");
+            .map(|u| sanitize_uid_for_status(&u.value))
+            .unwrap_or_else(|| "<no UID>".to_string());
         println!("{} {} {}", marker, key.fingerprint, uid);
     }
 
@@ -638,8 +638,8 @@ pub fn cmd_fetch(email: &str, dry_run: bool, keystore_path: Option<&PathBuf>) ->
     let uid = key_info
         .user_ids
         .first()
-        .map(|u| u.value.as_str())
-        .unwrap_or("<no UID>");
+        .map(|u| sanitize_uid_for_status(&u.value))
+        .unwrap_or_else(|| "<no UID>".to_string());
 
     if already_exists {
         eprint!("\nKey already in keystore. Merge updates? [y/N] ");

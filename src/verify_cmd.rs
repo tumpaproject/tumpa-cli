@@ -80,8 +80,12 @@ pub fn cmd_verify(
                 })
             }
             None => {
-                let valid = wecanencrypt::verify_bytes(&cert_data, &data)
-                    .map_err(|e| anyhow!("verify_bytes: {e}"))?;
+                // Accept only a cleartext message without surrounding text,
+                // as in the keystore path. Otherwise unsigned text shown
+                // next to a signed block would appear to be verified.
+                let valid = wecanencrypt::verify_bytes_cleartext_signer(&cert_data, &data)
+                    .map_err(|e| anyhow!("Failed to verify cleartext-signed message: {e}"))?
+                    .is_some();
                 report_external(&cert_info, valid);
                 Ok(if valid {
                     VerifyExit::Good

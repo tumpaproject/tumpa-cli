@@ -344,6 +344,7 @@ fn rpassword_prompt(prompt: &str) -> Result<Zeroizing<String>> {
 ///   "Das<<<<<<"             → "Das"
 ///   ""                      → ""
 pub fn format_cardholder_name(raw: &str) -> String {
+    let raw = libtumpa::verify::sanitize_uid_for_status(raw);
     let trimmed = raw.trim_end_matches('<');
     if trimmed.is_empty() {
         return String::new();

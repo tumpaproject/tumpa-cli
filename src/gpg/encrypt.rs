@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use libtumpa::store as ltstore;
+use libtumpa::verify::sanitize_uid_for_status;
 use libtumpa::{Passphrase, Pin};
 use zeroize::Zeroizing;
 
@@ -141,7 +142,7 @@ pub fn prepare_recipients(
     let mut resolved: Vec<Vec<u8>> = Vec::with_capacity(recipients.len());
     let mut fingerprints = Vec::with_capacity(recipients.len());
     let mut v6 = false;
-    let mut failed: Vec<&str> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
 
     for r in recipients {
         match ltstore::resolve_recipient(&keystore, r) {
@@ -155,12 +156,12 @@ pub fn prepare_recipients(
                     // Revoked / expired / no encryption-capable subkey:
                     // GnuPG also reports these as INV_RECP.
                     emit_inv_recp(&mut status_out, r)?;
-                    failed.push(r);
+                    failed.push(sanitize_uid_for_status(r));
                 }
             },
             Err(_) => {
                 emit_inv_recp(&mut status_out, r)?;
-                failed.push(r);
+                failed.push(sanitize_uid_for_status(r));
             }
         }
     }
@@ -314,7 +315,7 @@ fn sign_and_encrypt_dispatch(
 /// would inject extra status lines downstream — same threat model as
 /// `libtumpa::verify::sanitize_uid_for_status`.
 fn emit_inv_recp(status_out: &mut impl Write, recipient: &str) -> std::io::Result<()> {
-    let safe: String = recipient.chars().filter(|c| !c.is_control()).collect();
+    let safe = sanitize_uid_for_status(recipient);
     writeln!(status_out, "[GNUPG:] INV_RECP 0 {safe}")
 }
 

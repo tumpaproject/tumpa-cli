@@ -6,7 +6,7 @@ use std::io::{stderr, stdin, stdout, Read};
 use anyhow::Context;
 use clap::{CommandFactory, Parser};
 use clap_complete::generate;
-use tumpa_cli::{gpg, pinentry};
+use tumpa_cli::{gpg, pinentry, text};
 
 use cli::*;
 
@@ -19,7 +19,7 @@ fn main() {
         if verifying && matches!(e.downcast_ref(), Some(libtumpa::Error::KeyNotFound(_))) {
             std::process::exit(2);
         }
-        eprintln!("gpg: {e:#}");
+        eprintln!("gpg: {}", text::error_message(&format!("{e:#}"), "  "));
         std::process::exit(if verifying { 1 } else { 2 });
     }
 }
