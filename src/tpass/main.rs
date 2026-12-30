@@ -147,7 +147,7 @@ fn main() {
     };
 
     if let Err(e) = result {
-        eprintln!("{}", tumpa_cli::text::error_message(&e.to_string(), ""));
+        eprintln!("{}", tumpa_cli::text::error_message(&e.to_string(), "  "));
         std::process::exit(1);
     }
 }
